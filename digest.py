@@ -646,10 +646,17 @@ def compute_tier(rows_day: float, thresholds: dict = None) -> str:
     return "low"
 
 
+# Cobertura mínima (días con datos en la ventana de 30) para reevaluar tiers
+MIN_RETIER_DAYS = 10
+
+
 def retier_countries(db: TrendsDatabase, tiers_path: str = None) -> list:
     """
     Reevalúa el tier de cada país de config.CURRENT_REGIONS con el volumen
     real de los últimos 30 días en Turso y reescribe country_tiers.json.
+
+    La media se calcula sobre los días con datos, no sobre 30 fijos; con menos
+    de MIN_RETIER_DAYS días de cobertura no se reevalúa nada.
 
     Una sola query agregada (get_country_volumes_30d); países sin filas
     cuentan como 0 → low.
@@ -668,6 +675,10 @@ def retier_countries(db: TrendsDatabase, tiers_path: str = None) -> list:
     thresholds = getattr(config, 'TIER_THRESHOLDS',
                          {"high_min_rows_day": 15, "medium_min_rows_day": 4})
 
+    days = db.get_days_with_data_30d()
+    if days < MIN_RETIER_DAYS:
+        raise ValueError(f"solo hay {days} días con datos en los últimos 30 "
+                         f"(mínimo {MIN_RETIER_DAYS})")
     volumes = db.get_country_volumes_30d()
 
     # Tiers actuales (para calcular cambios); fichero ausente/corrupto →
@@ -686,7 +697,7 @@ def retier_countries(db: TrendsDatabase, tiers_path: str = None) -> list:
     stats = {}
     for geo in config.CURRENT_REGIONS:
         rows_30d = int(volumes.get(geo, 0))
-        rows_day_raw = rows_30d / 30.0
+        rows_day_raw = rows_30d / days
         tier = compute_tier(rows_day_raw, thresholds)
         rows_day = round(rows_day_raw, 1)
         new_tiers[geo] = tier
@@ -698,6 +709,7 @@ def retier_countries(db: TrendsDatabase, tiers_path: str = None) -> list:
     payload = {
         "updated": datetime.utcnow().strftime("%Y-%m-%d"),
         "source": "reevaluación mensual desde Turso (filas 30d, sin trending_rss)",
+        "days_with_data": days,
         "thresholds": thresholds,
         "tiers": new_tiers,
         "stats": stats,
@@ -938,8 +950,8 @@ def main():
 
     logger.info(f"Digest guardado: {filepath}")
 
-    # Guardar Markdown en reports/ (se commitea al repo — mantiene el
-    # historial navegable y actúa como keepalive del workflow)
+    # Guardar Markdown en reports/ (ignorado por git: este repo es público;
+    # el workflow lo copia al repo privado de archivo)
     reports_dir = os.path.join(os.path.dirname(__file__), "reports")
     os.makedirs(reports_dir, exist_ok=True)
 
@@ -950,13 +962,10 @@ def main():
             f.write(markdown)
     logger.info(f"Digest Markdown guardado: {md_path} (+ latest.md)")
 
-    # Actualizar dashboard del README y limpiar reports antiguos.
-    # En modo degradado NO se pisa el dashboard: conserva los últimos
-    # datos buenos en vez de mostrar ceros.
-    if not data.get('degraded'):
-        update_readme_dashboard(data)
-    else:
-        logger.warning("Modo degradado: se conserva el dashboard anterior del README")
+    # Actualizar el estado del README SIEMPRE, también en modo degradado: el
+    # bloque solo contiene estado operativo (no hay datos buenos que perder) y
+    # su commit diario es el keepalive del workflow.
+    update_readme_dashboard(data)
     prune_old_reports(reports_dir, days=90)
 
     # Notificación de éxito (opcional, requiere SLACK_WEBHOOK_URL)

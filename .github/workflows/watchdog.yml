@@ -3,7 +3,10 @@
 # Verifica diariamente que el monitor esté vivo:
 #   1. Que haya al menos un run exitoso en las últimas 24h.
 #   2. Que el workflow no esté deshabilitado (disabled_inactivity / disabled_manually).
-#   3. Si todo está sano, cierra los issues de watchdog abiertos.
+#   3. Que el commit keepalive diario siga llegando a main (< 4 días). Si se
+#      rompe, quedan ~56 días para arreglarlo antes de que GitHub desactive
+#      los workflows.
+#   4. Si todo está sano, cierra los issues de watchdog abiertos.
 #
 # LIMITACIÓN CONOCIDA: cuando GitHub deshabilita workflows por inactividad
 # del repo (60 días sin commits), deshabilita TODOS los workflows con
@@ -22,6 +25,7 @@ on:
 permissions:
   issues: write
   actions: read
+  contents: read
 
 jobs:
   watchdog:
@@ -103,6 +107,31 @@ jobs:
               }
             }
 
+            // === 3. Keepalive: antigüedad del último commit en main ===
+            const MAX_COMMIT_AGE_DAYS = 4;
+            const commits = await github.rest.repos.listCommits({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 1
+            });
+            const lastCommit = new Date(commits.data[0].commit.committer.date);
+            const ageDays = (Date.now() - lastCommit) / DAY_MS;
+            console.log(`Último commit: ${lastCommit.toISOString()} (${ageDays.toFixed(1)} días)`);
+
+            if (ageDays > MAX_COMMIT_AGE_DAYS) {
+              problems.push({
+                title: `Watchdog: keepalive roto - ${today}`,
+                body: [
+                  '## El commit keepalive diario no está llegando',
+                  '',
+                  `Último commit en la rama principal: ${lastCommit.toISOString()} (hace ${Math.floor(ageDays)} días).`,
+                  'GitHub desactiva TODOS los workflows programados a los 60 días sin commits.',
+                  '',
+                  `Revisar el step "Commit status (keepalive)" en los runs del digest: ${WORKFLOW_URL}`
+                ].join('\n')
+              });
+            }
+
             // === Issues de watchdog abiertos actualmente ===
             const issues = await github.rest.issues.listForRepo({
               owner: context.repo.owner,
@@ -112,7 +141,7 @@ jobs:
               per_page: 20
             });
 
-            // === 3. Todo sano → cerrar issues de watchdog abiertos ===
+            // === 4. Todo sano → cerrar issues de watchdog abiertos ===
             if (problems.length === 0) {
               console.log('Todo sano.');
               for (const issue of issues.data) {

@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
@@ -28,10 +29,43 @@ class TrendsDatabase:
     En GitHub Actions el archivo local es efímero, pero los datos persisten en la nube.
     """
 
+    # En modo remoto Turso cierra en el servidor las conexiones inactivas tras
+    # unos segundos. Entre combinaciones el scraper espera ~200s, así que la
+    # conexión se reabre si lleva más de este tiempo sin usarse.
+    REMOTE_IDLE_SECONDS = 5
+
     def __init__(self, remote_only: bool = False):
-        self.conn = None
+        self._conn = None
+        self._last_used = 0.0
         self._connected = False
         self._remote_only = remote_only
+
+    @property
+    def conn(self):
+        """Conexión activa; en modo remoto se reabre tras un periodo inactivo."""
+        if self._conn is not None and self._remote_only and self._connected:
+            now = time.monotonic()
+            if now - self._last_used > self.REMOTE_IDLE_SECONDS:
+                self._conn = self._open_remote()
+            self._last_used = now
+        return self._conn
+
+    @conn.setter
+    def conn(self, value):
+        self._conn = value
+        self._last_used = time.monotonic()
+
+    @staticmethod
+    def _open_remote():
+        """Abre una conexión remota directa (sin réplica local ni sync)."""
+        import libsql
+        return libsql.connect(config.TURSO_DATABASE_URL,
+                              auth_token=config.TURSO_AUTH_TOKEN)
+
+    def _reset_remote(self):
+        """Descarta la conexión remota tras un error (transacción a medias)."""
+        if self._remote_only and self._conn is not None:
+            self._last_used = float('-inf')
 
     def connect(self, remote_only: Optional[bool] = None) -> bool:
         """
@@ -39,9 +73,11 @@ class TrendsDatabase:
 
         Args:
             remote_only: Si True, usa conexión remota directa (sin replica local
-                ni sync). Ideal para flujos de solo lectura como digest/weekly:
-                el embedded replica descarga la BD completa en cada sync y agota
-                la cuota mensual del plan free de Turso (~107k filas × 11 syncs/día).
+                ni sync). Es el modo que deben usar TODOS los flujos de GitHub
+                Actions (main, digest, weekly): allí el disco es efímero y la
+                réplica descarga la BD completa en cada run, lo que agota los
+                3 GB/mes de syncs del plan free hacia el día 9 y bloquea Turso
+                el resto del mes. Las tablas deben existir ya.
 
         Returns:
             True si la conexión fue exitosa
@@ -62,7 +98,7 @@ class TrendsDatabase:
             if self._remote_only:
                 # Conexión remota directa: sin replica local, sin sync().
                 # Cada query viaja a Turso, pero no se descarga la BD entera.
-                self.conn = libsql.connect(turso_url, auth_token=turso_token)
+                self.conn = self._open_remote()
                 self._connected = True
                 logger.info("✓ Conectado a Turso (modo remoto, sin replica local)")
                 return True
@@ -182,6 +218,14 @@ class TrendsDatabase:
         if not self.is_connected or not trend_data_list:
             return
 
+        try:
+            self._insert_trends(trend_data_list, run_group)
+        except Exception:
+            self._reset_remote()
+            raise
+        logger.info(f"  Turso: {len(trend_data_list)} registros insertados")
+
+    def _insert_trends(self, trend_data_list: list, run_group: Optional[str]):
         now_iso = datetime.now(timezone.utc).isoformat()
 
         for item in trend_data_list:
@@ -205,7 +249,6 @@ class TrendsDatabase:
 
         self.conn.commit()
         self._sync()
-        logger.info(f"  Turso: {len(trend_data_list)} registros insertados")
 
     def _upsert_app_seen(self, normalized: str, display_name: str, country_code: str, now_iso: str):
         """Actualiza o inserta en apps_seen."""
@@ -786,6 +829,24 @@ class TrendsDatabase:
         ).fetchall()
 
         return {row[0]: row[1] for row in rows}
+
+    def get_days_with_data_30d(self) -> int:
+        """
+        Días naturales UTC con al menos una fila en los últimos 30 días.
+
+        Mide la cobertura real de la ventana: si hubo huecos (monitor parado,
+        Turso bloqueado), dividir entre 30 infravaloraría a todos los países.
+        """
+        if not self.is_connected:
+            return 0
+
+        row = self.conn.execute(
+            """SELECT COUNT(DISTINCT substr(timestamp, 1, 10))
+               FROM trends
+               WHERE timestamp >= datetime('now', '-30 days')
+               AND data_type != 'trending_rss'"""
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     def get_volume_last_n_days(self, n: int = 7) -> list:
         """

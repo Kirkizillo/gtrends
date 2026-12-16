@@ -5,11 +5,18 @@ on:
   # Separación de ~2h25min entre runs para evitar solapamientos
   # Cada grupo tarda ~40 min (3 términos × 4 regiones × 200s)
   schedule:
-    - cron: '0 0,12 * * *'    # group_1: WW, IN, US, BR
-    - cron: '25 2,14 * * *'   # group_2: ID, MX, PH, GB
-    - cron: '50 4,16 * * *'   # group_3: AU, VN, DE, RU
-    - cron: '15 7,19 * * *'   # group_4: TH, FR, IT, CO
-    - cron: '40 9,21 * * *'   # group_5: JP, TR, RO, NG
+    # Un cron por run (no '0 0,12'): así github.event.schedule dice si es el
+    # run de mañana o el de tarde aunque GitHub lo arranque horas más tarde.
+    - cron: '0 0 * * *'       # group_1 (am): WW, IN, US, BR
+    - cron: '0 12 * * *'      # group_1 (pm)
+    - cron: '25 2 * * *'      # group_2 (am): ID, MX, PH, GB
+    - cron: '25 14 * * *'     # group_2 (pm)
+    - cron: '50 4 * * *'      # group_3 (am): AU, VN, DE, RU
+    - cron: '50 16 * * *'     # group_3 (pm)
+    - cron: '15 7 * * *'      # group_4 (am): TH, FR, IT, CO
+    - cron: '15 19 * * *'     # group_4 (pm)
+    - cron: '40 9 * * *'      # group_5 (am): JP, TR, RO, NG
+    - cron: '40 21 * * *'     # group_5 (pm)
     # digest: 07:00 UTC ~= 9h Madrid (CEST) / 8h Madrid (CET, +-1h estacional
     # inevitable con cron fijo). Consolida el día UTC ANTERIOR completo.
     - cron: '0 7 * * *'       # digest: consolidado diario (día anterior)
@@ -30,7 +37,7 @@ on:
           - 'group_5'
           - 'digest'
 
-# Permisos necesarios para crear issues y commitear reports/ + README
+# Permisos necesarios para crear issues y commitear README + country_tiers.json
 permissions:
   contents: write
   issues: write
@@ -41,6 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       group: ${{ steps.set-group.outputs.group }}
+      slot: ${{ steps.set-group.outputs.slot }}
     steps:
       - name: Determine group from schedule
         id: set-group
@@ -50,17 +58,24 @@ jobs:
           else
             CRON="${{ github.event.schedule }}"
             case "$CRON" in
-              "0 0,12 * * *")    echo "group=group_1" >> $GITHUB_OUTPUT ;;
-              "25 2,14 * * *")   echo "group=group_2" >> $GITHUB_OUTPUT ;;
-              "50 4,16 * * *")   echo "group=group_3" >> $GITHUB_OUTPUT ;;
-              "15 7,19 * * *")   echo "group=group_4" >> $GITHUB_OUTPUT ;;
-              "40 9,21 * * *")   echo "group=group_5" >> $GITHUB_OUTPUT ;;
-              "0 7 * * *")       echo "group=digest"   >> $GITHUB_OUTPUT ;;
+              "0 0 * * *")    GROUP=group_1; SLOT=am ;;
+              "0 12 * * *")   GROUP=group_1; SLOT=pm ;;
+              "25 2 * * *")   GROUP=group_2; SLOT=am ;;
+              "25 14 * * *")  GROUP=group_2; SLOT=pm ;;
+              "50 4 * * *")   GROUP=group_3; SLOT=am ;;
+              "50 16 * * *")  GROUP=group_3; SLOT=pm ;;
+              "15 7 * * *")   GROUP=group_4; SLOT=am ;;
+              "15 19 * * *")  GROUP=group_4; SLOT=pm ;;
+              "40 9 * * *")   GROUP=group_5; SLOT=am ;;
+              "40 21 * * *")  GROUP=group_5; SLOT=pm ;;
+              "0 7 * * *")    GROUP=digest;  SLOT= ;;
               *)
                 echo "::error::Unknown schedule trigger: '$CRON'"
                 exit 1
                 ;;
             esac
+            echo "group=$GROUP" >> $GITHUB_OUTPUT
+            echo "slot=$SLOT" >> $GITHUB_OUTPUT
           fi
 
   scrape-and-export:
@@ -105,6 +120,7 @@ jobs:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SCAN_SLOT: ${{ needs.determine-group.outputs.slot }}
         run: |
           GROUP="${{ needs.determine-group.outputs.group }}"
           if [ "$GROUP" = "digest" ]; then
@@ -120,15 +136,27 @@ jobs:
       # country_tiers.json. Este repo es PÚBLICO: reports/ (el digest
       # completo con nombres de apps) NUNCA se commitea aquí — ver el
       # step "Push digest to private archive" más abajo.
-      # El commit diario sigue actuando como keepalive: evita que GitHub
-      # desactive el workflow tras 60 días sin actividad.
-      - name: Commit digest reports
-        if: success() && needs.determine-group.outputs.group == 'digest'
+      # KEEPALIVE: este commit diario evita que GitHub desactive los workflows
+      # tras 60 días sin actividad (pasó en mayo y en noviembre de 2026). Por
+      # eso se hace aunque el digest falle, con commit vacío si no hay cambios,
+      # y con --autostash por si algún fichero trackeado quedó modificado. El
+      # watchdog avisa si deja de producirse.
+      - name: Commit status (keepalive)
+        if: "!cancelled() && needs.determine-group.outputs.group == 'digest'"
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md country_tiers.json
-          git diff --cached --quiet || (git commit -m "chore(digest): status update $(date -u +%F) [skip ci]" && git pull --rebase origin main && git push)
+          git commit --allow-empty -m "chore(digest): status update $(date -u +%F) [skip ci]"
+          for attempt in 1 2 3; do
+            if git pull --rebase --autostash origin main && git push origin HEAD:main; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep $((attempt * 5))
+          done
+          echo "::error::No se pudo subir el commit keepalive"
+          exit 1
 
       # Archiva el digest completo (con nombres de apps) en el repo PRIVADO
       # gemelo Kirkizillo/gtrends-archive-private — nunca en este repo
@@ -146,17 +174,18 @@ jobs:
             echo "::warning::PRIVATE_ARCHIVE_TOKEN no configurado — se omite el archivo privado. Ver TODO.md."
             exit 0
           fi
-          TODAY=$(date -u +%F)
+          # El digest lleva la fecha del día consolidado (ayer), no la de hoy.
+          # reports/ no está en git: solo contiene lo generado en este run.
+          ls reports/digest_*.md
           rm -rf /tmp/private-archive
           git clone --depth 1 "https://x-access-token:${PRIVATE_ARCHIVE_TOKEN}@github.com/${PRIVATE_ARCHIVE_REPO}.git" /tmp/private-archive
           mkdir -p /tmp/private-archive/reports
-          cp "reports/digest_${TODAY}.md" /tmp/private-archive/reports/ 2>/dev/null || echo "Sin digest_${TODAY}.md que copiar"
-          cp reports/latest.md /tmp/private-archive/reports/ 2>/dev/null || true
+          cp reports/digest_*.md reports/latest.md /tmp/private-archive/reports/
           cd /tmp/private-archive
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add reports/
-          git diff --cached --quiet || (git commit -m "digest ${TODAY}" && git push)
+          git diff --cached --quiet || (git commit -m "digest $(date -u +%F)" && git push)
 
       - name: Upload logs as artifact
         if: always()

@@ -216,7 +216,8 @@ class TrendsScraper:
         """Retorna timestamp actual en formato ISO (UTC)."""
         return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
-    def _fetch_with_retry(self, fetch_func, term: str = None, geo: str = None, max_retries: int = None):
+    def _fetch_with_retry(self, fetch_func, term: str = None, geo: str = None, max_retries: int = None,
+                          timeframe: str = None):
         """
         Ejecuta una función de fetch con reintentos para errores 429.
         Usa backoff exponencial con límite máximo configurable.
@@ -226,6 +227,7 @@ class TrendsScraper:
             term: Término de búsqueda (para reconstruir payload tras reinicio)
             geo: Código de país (para reconstruir payload tras reinicio)
             max_retries: Número máximo de reintentos (default: config.MAX_RETRIES)
+            timeframe: Timeframe del payload original (default: config.TIMEFRAME)
 
         Returns:
             Resultado de la función
@@ -262,7 +264,7 @@ class TrendsScraper:
                             pytrends_geo = "" if geo == "WW" else geo
                             self.pytrends.build_payload(
                                 kw_list=[term],
-                                timeframe=config.TIMEFRAME,
+                                timeframe=timeframe or config.TIMEFRAME,
                                 geo=pytrends_geo
                             )
                     else:
@@ -295,7 +297,8 @@ class TrendsScraper:
 
         try:
             self._build_payload(term, geo, timeframe=timeframe)
-            queries = self._fetch_with_retry(lambda: self.pytrends.related_queries(), term=term, geo=geo)
+            queries = self._fetch_with_retry(
+                lambda: self.pytrends.related_queries(), term=term, geo=geo, timeframe=timeframe)
 
             if not queries or term not in queries:
                 logger.warning(f"No se encontraron queries para '{term}'")

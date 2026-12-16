@@ -170,10 +170,11 @@ class TestComputeTier:
 class TestRetierCountries:
     """Reevaluación mensual completa con BD mockeada."""
 
-    def _fake_db(self, volumes):
+    def _fake_db(self, volumes, days=30):
         db = MagicMock(spec=TrendsDatabase)
         db.is_connected = True
         db.get_country_volumes_30d.return_value = volumes
+        db.get_days_with_data_30d.return_value = days
         return db
 
     def test_tier_assignment_and_changes(self, tmp_path):
@@ -229,6 +230,25 @@ class TestRetierCountries:
         changes = retier_countries(self._fake_db(volumes), tiers_path=str(tiers_path))
         assert changes == [("AU", "high", "low", 0.0)]
         assert tiers_path.exists()
+
+    def test_average_uses_days_with_data(self, tmp_path):
+        """Con huecos en la ventana la media usa solo los días con datos."""
+        tiers_path = tmp_path / "country_tiers.json"
+        volumes = {geo: 3000 for geo in config.CURRENT_REGIONS}
+        volumes["CO"] = 300  # 10/día sobre 30, pero 20/día sobre 15 reales
+
+        retier_countries(self._fake_db(volumes, days=15), tiers_path=str(tiers_path))
+        written = json.loads(tiers_path.read_text(encoding='utf-8'))
+        assert written["tiers"]["CO"] == "high"
+        assert written["days_with_data"] == 15
+
+    def test_low_coverage_keeps_previous_file(self, tmp_path):
+        """Con muy pocos días de datos no se reevalúa ni se toca el fichero."""
+        tiers_path = tmp_path / "country_tiers.json"
+        tiers_path.write_text('{"tiers": {"IN": "high"}}', encoding='utf-8')
+        with pytest.raises(ValueError):
+            retier_countries(self._fake_db({"IN": 10}, days=3), tiers_path=str(tiers_path))
+        assert tiers_path.read_text(encoding='utf-8') == '{"tiers": {"IN": "high"}}'
 
     def test_boundary_volumes(self, tmp_path):
         """Límites exactos de filas/30d: 450 → high, 120 → medium."""

@@ -35,3 +35,5 @@ env/
 Thumbs.db
 .claude/
 !country_tiers.json
+# Digests con datos de negocio: este repo es publico
+reports/

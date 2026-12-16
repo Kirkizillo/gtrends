@@ -86,16 +86,17 @@ python main.py --setup
 - Velocity tracking: prefix-match LIKE queries to avoid false positives
 - Weekly queries: top by country, new apps, cross-market (3+ countries), week comparison
 - Optional — system continues working without Turso (Google Sheets only)
-- Embedded replica mode: local temp file + cloud sync
+- ALWAYS connect with `remote_only=True` from GitHub Actions flows (main, digest, weekly). The embedded replica downloads the whole DB on every run and exhausts the free plan's 3 GB/month of syncs by day ~9, which blocks Turso until next month. Idle remote connections are reopened automatically (`conn` property)
 
 **digest.py** - Daily digest (07:00 UTC cron, ~9h Madrid):
 - Consolidates the full PREVIOUS UTC day's runs (default date = yesterday, not today — the day is only fully closed by 07:00 UTC the next morning)
-- Outputs three formats from one `fetch_digest_data()` call: HTML (`logs/digest_YYYY-MM-DD.html`, ephemeral artifact), Markdown (`reports/digest_YYYY-MM-DD.md`, committed archive), and Slack Block Kit (`build_slack_digest_blocks()`, sent via `notify_slack_success()` to a private channel — never the public repo)
+- Outputs three formats from one `fetch_digest_data()` call: HTML (`logs/digest_YYYY-MM-DD.html`, ephemeral artifact), Markdown (`reports/digest_YYYY-MM-DD.md`, private archive only), and Slack Block Kit (`build_slack_digest_blocks()`, sent via `notify_slack_success()` to a private channel — never the public repo)
 - Sections: volume comparison (vs day before), top apps (up to 25, capped per-format for display), new apps, region activity, casino/betting demoted to its own section (reuses `report_generator.CASINO_PATTERNS`)
 - `get_today_top_apps()` (database.py) deduplicates space-collapsed name variants ("789 Bingo" == "789bingo") after over-fetching from SQL, mirroring `report_generator._get_base_app_name`
 - On Sundays (checked against the reported date, not the run date): also generates weekly report and triggers tab cleanup
 - `--weekly` flag to force weekly report; `--preview-slack` to render Slack blocks to `logs/slack_blocks_preview.json` without sending/connecting live
-- Degrades cleanly if Turso is unreachable: emits a "modo degradado" digest and still commits (keepalive)
+- Degrades cleanly if Turso is unreachable: emits a "modo degradado" digest and still updates the README status
+- `reports/` is gitignored (public repo): the workflow copies it to the private archive repo
 
 **weekly_report.py** - Weekly HTML report:
 - Top 10 apps per market (20 countries), new apps by region, cross-market trends (3+ countries)
@@ -122,17 +123,18 @@ Runs 11 times daily (5 groups × 2 runs + 1 digest), staggered ~2h25min apart:
 - 09:40, 21:40 UTC → group_5 (JP, TR, RO, NG)
 - 07:00 UTC → digest (consolidates the day BEFORE; weekly report if that day was a Sunday)
 
-Actual scans per run also depend on the adaptive per-country tier (`country_tiers.json` — see `main.py::should_scan_country`): `high` tier scans every run, `medium` only the morning run, `low` only the morning run every 3rd day.
+Actual scans per run also depend on the adaptive per-country tier (`country_tiers.json` — see `main.py::should_scan_country`): `high` tier scans every run, `medium` only the morning run, `low` only the morning run every 3rd day. "Morning" means the scheduled cron (`SCAN_SLOT=am|pm`, set by the workflow), NOT the actual start time: GitHub starts crons hours late (median ~4.5h). That is why every run has its own cron line.
+
+**Keepalive:** GitHub disables scheduled workflows after 60 days without commits (it killed the project in May and November 2026). The digest job's "Commit status (keepalive)" step commits daily even if the digest fails or nothing changed; the watchdog opens an issue if the last commit is older than 4 days. `tests/test_keepalive.py` runs that step's real script against a local repo — keep it passing. A green run is not proof of health: check that the bot's daily commit exists.
 
 Group detection uses `github.event.schedule` for deterministic cron-to-group mapping (immune to GitHub Actions scheduling delays).
 
 On failure: Creates GitHub Issue automatically (with dedup, max 1 per 24h) + optional Slack notification.
 On success: Auto-closes any open `scraping-failure` issues.
 
-### Current Status (2026-03-16)
+### Current Status (2026-12-16)
 
-The system is stable with 100% success rate since Feb 3 (Run #83 onward, 0 failures).
-All data exports correctly to Google Sheets + Turso DB.
+Stopped from Nov 14 to Dec 16, 2026 (`disabled_inactivity`) and re-enabled after fixing the keepalive commit, the Turso sync quota burn and the tier/cron-delay bug. Google Sheets has the full history except the gaps May 15 – Jul 7 and Nov 15 – Dec 16. Turso only has days 1-9 of each month between April and November 2026.
 
 **Deployment timeline:**
 - Feb 13: Territory scaling (12→20 regions, 3→5 groups)
@@ -141,6 +143,7 @@ All data exports correctly to Google Sheets + Turso DB.
 - Mar 6: Removed 6 dead localized keywords (FR, IT, DE, JP, CN, RO), replaced CN with CO (Colombia)
 - Mar 12: Turso DB integration, novelty detection, HTML reports, velocity tracking, daily digest
 - Mar 16: Fixed deterministic group detection (github.event.schedule), velocity query precision, normalization consistency, weekly report, tab cleanup
+- Dec 16: Keepalive always commits, main.py on remote Turso, one cron per run with am/pm slot
 
 **Active localized keywords:** `apk indir` (TR), `descargar apk` (MX, CO), `скачать apk` (RU), `baixar apk` (BR), `unduh apk` (ID), `ดาวน์โหลด apk` (TH)
 

@@ -2,7 +2,7 @@
 
 Sistema automatizado para extraer datos de Google Trends y exportarlos a Google Sheets, ejecutado vía GitHub Actions.
 
-**Estado:** Estable. 100% de éxito desde 2026-02-03 (~200+ runs consecutivos). Los datos se exportan correctamente a Google Sheets en cada ejecución.
+**Estado:** reactivado el 2026-12-16 tras un parón desde el 14 de noviembre (ver CLAUDE.md). El bloque siguiente se actualiza a diario; si su fecha es antigua, algo va mal.
 
 <!-- DASHBOARD:START -->
 ## Estado

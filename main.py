@@ -55,11 +55,26 @@ def load_country_tiers(path: str = None) -> dict:
         return {}
 
 
-def should_scan_country(geo: str, tiers: dict, now_utc: datetime) -> tuple:
+def is_morning_run(now_utc: datetime, slot: str = None) -> bool:
+    """
+    True si este run es el de mañana de su grupo.
+
+    Manda el cron programado (SCAN_SLOT=am/pm, lo fija el workflow), no la hora
+    real: GitHub arranca los crons con horas de retraso (mediana ~4,5h, máximo
+    ~11h en ago-nov 2026) y los runs "de mañana" empezaban pasadas las 12:00,
+    con lo que los países medium/low no se escaneaban en ninguno de los dos.
+    Sin slot (ejecución manual o local) se usa la hora actual.
+    """
+    if slot in ('am', 'pm'):
+        return slot == 'am'
+    return now_utc.hour < 12
+
+
+def should_scan_country(geo: str, tiers: dict, now_utc: datetime, slot: str = None) -> tuple:
     """
     Decide si un país debe escanearse en este run según su tier.
 
-    Cada grupo tiene un run de mañana (<12h UTC) y otro de tarde/noche:
+    Cada grupo tiene un run de mañana y otro de tarde/noche (ver is_morning_run):
       - high (o desconocido): siempre → 2 escaneos/día (fail-safe)
       - medium: solo el run de mañana → 1 escaneo/día
       - low: solo mañanas y cuando el día del año es múltiplo de 3
@@ -69,20 +84,22 @@ def should_scan_country(geo: str, tiers: dict, now_utc: datetime) -> tuple:
         geo: Código de país (ej. 'IN')
         tiers: Dict de load_country_tiers()
         now_utc: Datetime actual en UTC
+        slot: 'am' | 'pm' según el cron programado; None → hora actual
 
     Returns:
         Tupla (escanear: bool, motivo: str)
     """
     tier = (tiers.get('tiers') or {}).get(geo, 'high')
+    morning = is_morning_run(now_utc, slot)
 
     if tier == 'medium':
-        if now_utc.hour < 12:
+        if morning:
             return (True, "medium: run de mañana")
-        return (False, "medium: solo se escanea en el run de mañana (<12h UTC)")
+        return (False, "medium: solo se escanea en el run de mañana")
 
     if tier == 'low':
-        if now_utc.hour >= 12:
-            return (False, "low: solo se escanea en el run de mañana (<12h UTC)")
+        if not morning:
+            return (False, "low: solo se escanea en el run de mañana")
         if now_utc.timetuple().tm_yday % 3 != 0:
             return (False, "low: solo se escanea cada 3 días (día del año % 3 == 0)")
         return (True, "low: mañana y día apto")
@@ -319,7 +336,9 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
         sys.exit(1)
 
     # Turso es opcional — si no está configurado, el sistema sigue funcionando
-    db_connected = db.connect()
+    # remote_only: la réplica embebida descarga la BD entera en cada run y
+    # agota la cuota mensual de syncs de Turso (ver TrendsDatabase.connect)
+    db_connected = db.connect(remote_only=True)
     if not db_connected:
         logger.warning("Turso no disponible — continuando sin base de datos")
 
@@ -336,9 +355,11 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
     # success_rate siga siendo honesto)
     tiers = load_country_tiers()
     now_utc = datetime.utcnow()
+    slot = os.getenv("SCAN_SLOT", "").strip().lower() or None
+    logger.info(f"Slot programado: {slot or 'sin definir (se usa la hora actual)'}")
     skipped_regions = {}
     for geo in regions:
-        scan, reason = should_scan_country(geo, tiers, now_utc)
+        scan, reason = should_scan_country(geo, tiers, now_utc, slot)
         if not scan:
             tier = (tiers.get('tiers') or {}).get(geo, 'high')
             skipped_regions[geo] = reason

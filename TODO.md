@@ -2,6 +2,9 @@
 
 ## Pendiente de acción del usuario (2026-07-20) — digest privado
 
+> **2026-12-16:** siguen sin crearse los dos secrets de abajo, así que el digest
+> no llega a nadie (ni Slack ni archivo privado).
+
 El repo `Kirkizillo/gtrends` es **público**. Hasta el 20 de julio, el README y
 `reports/*.md` exponían nombres de apps top por día (inteligencia competitiva).
 Se ha cortado la fuga a partir de ahora (README neutro, `reports/` ya no se
