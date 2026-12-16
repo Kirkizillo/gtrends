@@ -312,6 +312,28 @@ Columnas en cada pestaña de datos:
 
 Las pestañas de informe contienen secciones con apps detectadas, watchlist y métricas.
 
+### Oportunidades e Identidades
+
+Se rehacen cada mañana con el digest. El equipo puede escribir en las columnas indicadas; se leen antes de reescribir.
+
+**`Oportunidades`**: qué hacer con cada app que buscan los usuarios, de más a menos prioridad.
+
+| Acción | Cuándo |
+|---|---|
+| AÑADIR | Está gratis en Google Play y no hay rastro de ficha en Uptodown (un cambio de nombre puede ocultarla) |
+| ACTUALIZAR | Google Play va 21 días o más por delante de la ficha, o piden una versión más nueva |
+| POTENCIAR | Tiene ficha al día y la demanda crece, es nueva en las búsquedas o la buscan con «uptodown» |
+| RETIRADA | Se busca, pero su ficha se retiró o no tiene descarga. Solo si el motivo ya no aplica |
+| VIGILAR | Tendencia sólida sin identificar |
+
+En **Decisión** se puede escribir lo que se quiera; si contiene «descartar», la app no vuelve a salir.
+
+**`Identidades`**: qué app es cada nombre («minecraft», «whatsapp»), con su package y sus enlaces. Para corregir una,
+cambia los enlaces y pon **Fijar** = `sí`: el monitor ya no la vuelve a identificar. También se pueden añadir filas a
+mano con Nombre, enlaces y Fijar.
+
+Las apps de pago y las de apuestas no se proponen.
+
 ## Troubleshooting
 
 ### Error: "credentials.json not found"

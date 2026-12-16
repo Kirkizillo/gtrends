@@ -128,6 +128,7 @@ def generate_digest_html(data: dict) -> str:
         <div class="meta">{date} | Consolidado de todas las ejecuciones del dia</div>
     </div>
 
+    {_opportunities_html(data.get('opportunities'))}
     {_comparison_section(comparison)}
     {_top_apps_section(top_apps)}
     {_new_apps_section(new_apps)}
@@ -292,6 +293,40 @@ def _md_esc(text: str) -> str:
     return str(text).replace('|', '\\|')
 
 
+def _opportunities_markdown(items: list) -> list:
+    """Oportunidades en Markdown. None = no se pudieron calcular hoy."""
+    from opportunities import digest_sections
+    if items is None:
+        return []
+    lines = []
+    for title, group, total in digest_sections(items):
+        lines += [f"## {title} ({total})", "", "| Prioridad | App | Por qué | Países | Ficha |",
+                  "|---|---|---|---|---|"]
+        for o in group:
+            url = o['uptodown_url'] or o['play_url']
+            link = f"[ver]({url})" if url else ""
+            lines.append(f"| {o['score']} | {_md_esc(o['app'])} | {_md_esc(o['why'])} | "
+                         f"{', '.join(o['countries'][:5])} | {link} |")
+        lines.append("")
+    return lines
+
+
+def _opportunities_html(items: list) -> str:
+    """Oportunidades en HTML, con los mismos estilos que el resto de secciones."""
+    from opportunities import digest_sections
+    parts = []
+    for title, group, total in digest_sections(items or []):
+        rows = "".join(
+            f"<tr><td>{o['score']}</td><td>" +
+            (f'<a href="{_esc(url)}">{_esc(o["app"])}</a>' if url else _esc(o["app"])) +
+            f"</td><td>{_esc(o['why'])}</td><td>{_esc(', '.join(o['countries'][:5]))}</td></tr>"
+            for o in group for url in [o['uptodown_url'] or o['play_url']])
+        parts.append(f'<div class="card"><h2>{_esc(title)} ({total})</h2><table>'
+                     f"<tr><th>Prioridad</th><th>App</th><th>Por qué</th><th>Países</th></tr>"
+                     f"{rows}</table></div>")
+    return "\n".join(parts)
+
+
 def generate_digest_markdown(data: dict) -> str:
     """
     Genera la versión Markdown compacta del digest diario.
@@ -322,6 +357,8 @@ def generate_digest_markdown(data: dict) -> str:
         f"Generado: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
         "",
     ]
+
+    lines += _opportunities_markdown(data.get('opportunities'))
 
     if data.get('degraded'):
         lines += [
@@ -469,6 +506,22 @@ def build_slack_digest_blocks(data: dict, history_7d: list = None,
         {"type": "divider"},
     ]
 
+    # Lo primero, lo accionable. Una section por acción: el límite de Slack es
+    # de 3000 caracteres por section.
+    opportunities = data.get('opportunities')
+    if opportunities:
+        from opportunities import digest_sections
+        for title, group, total in digest_sections(opportunities):
+            lines = [f"*{title}* ({total})"]
+            for o in group:
+                url = o['uptodown_url'] or o['play_url']
+                name = _slack_esc(o['app'][:50])
+                flags = " ".join(render_utils.flag_or_code(c) for c in o['countries'][:4])
+                lines.append(f"• *{f'<{url}|{name}>' if url else name}* {flags} — "
+                             f"{_slack_esc(o['why'][:140])}")
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)[:2990]}})
+        blocks.append({"type": "divider"})
+
     if not data.get('degraded'):
         # Volumen + sparkline de 7 días
         arrow = render_utils.trend_arrow(comp['change_pct'])
@@ -501,8 +554,9 @@ def build_slack_digest_blocks(data: dict, history_7d: list = None,
             blocks.append({"type": "section", "text": {"type": "mrkdwn",
                            "text": "_Sin apps detectadas hoy._"}})
 
-        # Apps nuevas
-        if new_apps:
+        # Apps nuevas, sin filtrar: solo si hoy no hay oportunidades (9 de cada
+        # 10 desaparecen en dos semanas, ver opportunities.trend_score)
+        if new_apps and not opportunities:
             lines = [f"*🆕 Apps nuevas hoy ({len(new_apps)}):*"]
             for item in new_apps[:NEW_APPS_CAP]:
                 countries = ", ".join(render_utils.flag_or_code(c) for c in (item.get('countries') or [])[:3])
@@ -870,6 +924,23 @@ def notify_slack_success(data: dict, full_report_url: str = None) -> bool:
         return False
 
 
+def compute_opportunities(db: TrendsDatabase, date_str: str) -> list:
+    """Oportunidades del día, o None si fallan: nunca deben tumbar el digest."""
+    try:
+        import opportunities
+        from google_sheets_exporter import GoogleSheetsExporter
+        exporter = GoogleSheetsExporter()
+        if not exporter.connect():
+            raise ConnectionError("Google Sheets no disponible")
+        return opportunities.run(db, exporter, until=date_str)
+    except Exception as e:
+        # Solo el tipo: el mensaje podría llevar nombres de apps y el log es público
+        logger.error(f"No se pudieron calcular las oportunidades: {type(e).__name__}",
+                     exc_info=config.LOG_REPORT_CONTENT)
+        print("::error::No se pudieron calcular las oportunidades del día")
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description="Genera digest diario consolidado")
     parser.add_argument('--date', type=str, help="Fecha YYYY-MM-DD (default: hoy)")
@@ -916,6 +987,8 @@ def main():
     # matutino", no el día en curso (que a las 07:00 UTC apenas ha arrancado).
     date_str = args.date or (datetime.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d")
     data = fetch_digest_data(db, date=date_str)
+    if connected and not args.date:
+        data['opportunities'] = compute_opportunities(db, date_str)
     html = generate_digest_html(data)
     markdown = generate_digest_markdown(data)
 

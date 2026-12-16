@@ -80,7 +80,7 @@ python main.py --setup
 - Unicode-aware normalization (diacritics removal) consistent with database.py
 
 **database.py** - Turso (SQLite cloud) integration:
-- Tables: `trends` (all scraped data), `apps_seen` (novelty tracking), `run_metrics`
+- Tables: `trends` (all scraped data), `apps_seen` (novelty tracking), `run_metrics`, `app_registry` (identities)
 - `_normalize_title()` - Unicode-aware normalization with diacritics removal, suffix stripping
 - Novelty detection: tracks first-seen apps, resurgent detection (>7 days gap)
 - Velocity tracking: prefix-match LIKE queries to avoid false positives
@@ -97,6 +97,20 @@ python main.py --setup
 - `--weekly` flag to force weekly report; `--preview-slack` to render Slack blocks to `logs/slack_blocks_preview.json` without sending/connecting live
 - Degrades cleanly if Turso is unreachable: emits a "modo degradado" digest and still updates the README status
 - `reports/` is gitignored (public repo): the workflow copies it to the private archive repo
+
+**app_identity.py** - From a search to a concrete app:
+- `parse_query()` splits a search into app name + intents (old version, pc, mod, "uptodown"...) + requested versions. Handles localized filler words and Cyrillic homoglyphs
+- `Resolver.resolve()`: name → Google Play → package → Uptodown listing by package. Uptodown's search is fuzzy and always returns something, so a result only counts if the package matches (or, for apps not on Google Play, the exact name with no ambiguity)
+- Statuses: `en_uptodown`, `falta` (free on Play, never had a listing), `retirada` (listing withdrawn or without download), `de_pago` (cannot be published: Minecraft, Geometry Dash), `externa`, `ambigua`
+- `LookupFailed` means "could not check", never "not there"
+
+**opportunities.py** - What the content team should do (runs inside the digest job):
+- Groups all variants of an app, scores the trend and picks an action: AÑADIR, ACTUALIZAR, POTENCIAR, VIGILAR
+- Windows count days WITH data, not calendar days, so a monitor outage does not make everything look new
+- Identities live in Turso table `app_registry`; known names are not searched again (`TTL_DAYS`), sure ones are only refreshed
+- Sheets tabs `Oportunidades` and `Identidades` are rewritten daily, but the team's input is read first: `Decisión` ("descartar" hides the app) and `Fijar` = sí (the row overrides the monitor)
+- Weights of `trend_score()` come from a backtest on Aug-Nov 2026: top 10 new apps still alive 2-4 weeks later 39% vs 10% for the old "new today" list. Re-run a backtest before changing them
+- Failures never break the digest; they show up as `::error::` in the run
 
 **weekly_report.py** - Weekly HTML report:
 - Top 10 apps per market (20 countries), new apps by region, cross-market trends (3+ countries)
@@ -138,7 +152,7 @@ On success: Auto-closes any open `scraping-failure` issues.
 
 ### Current Status (2026-12-16)
 
-Stopped from Nov 14 to Dec 16, 2026 (`disabled_inactivity`) and re-enabled after fixing the keepalive commit, the Turso sync quota burn and the tier/cron-delay bug. Google Sheets has the full history except the gaps May 15 – Jul 7 and Nov 15 – Dec 16. Turso only has days 1-9 of each month between April and November 2026.
+Stopped from Nov 14 to Dec 16, 2026 (`disabled_inactivity`) and re-enabled after fixing the keepalive commit, the Turso sync quota burn and the tier/cron-delay bug. Google Sheets has the full history except the gaps May 15 – Jul 7 and Nov 15 – Dec 16. Turso was backfilled from Sheets on Dec 16 (Jul-Nov, rows with `run_group='backfill'`); nothing older than July because of the 180-day retention. Do NOT run `migrate_to_turso.py`: it would duplicate every row.
 
 **Deployment timeline:**
 - Feb 13: Territory scaling (12→20 regions, 3→5 groups)
@@ -148,6 +162,7 @@ Stopped from Nov 14 to Dec 16, 2026 (`disabled_inactivity`) and re-enabled after
 - Mar 12: Turso DB integration, novelty detection, HTML reports, velocity tracking, daily digest
 - Mar 16: Fixed deterministic group detection (github.event.schedule), velocity query precision, normalization consistency, weekly report, tab cleanup
 - Dec 16: Keepalive always commits, main.py on remote Turso, one cron per run with am/pm slot
+- Dec 16: Opportunities (Uptodown/Google Play cross-check, identity registry, backtested score)
 
 **Active localized keywords:** `apk indir` (TR), `descargar apk` (MX, CO), `скачать apk` (RU), `baixar apk` (BR), `unduh apk` (ID), `ดาวน์โหลด apk` (TH)
 

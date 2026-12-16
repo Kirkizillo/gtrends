@@ -182,6 +182,14 @@ class TrendsDatabase:
             )
         """)
 
+        # Identidades: nombre buscado → app concreta (ver app_identity.py)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS app_registry (
+                key TEXT PRIMARY KEY,
+                identity_json TEXT NOT NULL
+            )
+        """)
+
         # Índices para consultas frecuentes
         self.conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_trends_country_ts
@@ -1086,6 +1094,53 @@ class TrendsDatabase:
         except Exception as e:
             logger.warning(f"Error en purge_old_trends: {e}")
             return 0
+
+    # =========================================================================
+    # Oportunidades (opportunities.py). Sin try/except a propósito: un fallo
+    # debe verse en el digest, no pasar por "hoy no hay oportunidades".
+    # =========================================================================
+
+    def get_data_days(self, until: str, limit: int, min_rows: int) -> list:
+        """Últimos días con datos hasta `until` incluido, del más reciente al más antiguo."""
+        rows = self.conn.execute(
+            """SELECT substr(timestamp, 1, 10) AS day, COUNT(*) FROM trends
+               WHERE data_type != 'trending_rss' AND timestamp < ?
+               GROUP BY day HAVING COUNT(*) >= ? ORDER BY day DESC LIMIT ?""",
+            (until + "~", min_rows, limit)  # "~" ordena después de cualquier hora
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    def get_daily_queries(self, since: str, until: str) -> list:
+        """Lista de (día, país, búsqueda, está_en_top, filas)."""
+        rows = self.conn.execute(
+            """SELECT substr(timestamp, 1, 10) AS day, country_code, title,
+                      MAX(data_type = 'queries_top'), COUNT(*)
+               FROM trends
+               WHERE data_type != 'trending_rss' AND timestamp >= ? AND timestamp < ?
+               GROUP BY day, country_code, title""",
+            (since, until + "~")
+        ).fetchall()
+        return [(r[0], r[1], r[2], bool(r[3]), r[4]) for r in rows]
+
+    def get_first_seen(self) -> dict:
+        """Primer día de cada búsqueda dentro de la retención."""
+        rows = self.conn.execute(
+            """SELECT title, substr(MIN(timestamp), 1, 10) FROM trends
+               WHERE data_type != 'trending_rss' GROUP BY title"""
+        ).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def load_registry(self) -> dict:
+        rows = self.conn.execute("SELECT key, identity_json FROM app_registry").fetchall()
+        return {r[0]: json.loads(r[1]) for r in rows}
+
+    def save_registry(self, identities: dict):
+        for key, identity in identities.items():
+            self.conn.execute(
+                "INSERT OR REPLACE INTO app_registry (key, identity_json) VALUES (?, ?)",
+                (key, json.dumps(identity, ensure_ascii=False)))
+        self.conn.commit()
+        self._sync()
 
     def get_db_size_mb(self) -> float:
         """

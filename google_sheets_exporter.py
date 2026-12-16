@@ -247,6 +247,30 @@ class GoogleSheetsExporter:
 
         return counts
 
+    def read_table(self, sheet_name: str) -> List[dict]:
+        """Filas de una pestaña como dicts por cabecera. [] si aún no existe."""
+        try:
+            values = self.spreadsheet.worksheet(sheet_name).get_all_values()
+        except gspread.exceptions.WorksheetNotFound:
+            return []
+        return [dict(zip(values[0], row)) for row in values[1:]] if values else []
+
+    def write_table(self, sheet_name: str, headers: List[str], rows: List[list]):
+        """Reescribe entera una pestaña, conservando su formato y su posición."""
+        size = {"rows": len(rows) + 1, "cols": len(headers)}
+        try:
+            worksheet = self.spreadsheet.worksheet(sheet_name)
+            # Al menos 2 filas: Sheets no permite congelar la única que hay
+            worksheet.resize(rows=max(size["rows"], 2), cols=size["cols"])
+        except gspread.exceptions.WorksheetNotFound:
+            worksheet = self.spreadsheet.add_worksheet(
+                title=sheet_name, rows=max(size["rows"], 2), cols=size["cols"], index=0)
+            worksheet.format("1:1", {"textFormat": {"bold": True}})
+            worksheet.freeze(rows=1)
+        # Si hay menos filas que antes, resize ya ha quitado las sobrantes
+        blank = [[""] * len(headers)] if not rows else []
+        worksheet.update(range_name="A1", values=[headers] + rows + blank, value_input_option="RAW")
+
     def export_report_to_sheet(self, headers: List[str], rows: List[List[str]],
                                 timestamp: datetime = None) -> Optional[str]:
         """
