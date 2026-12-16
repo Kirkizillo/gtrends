@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass, field
 
+import config
 from trends_scraper import TrendData
 
 logger = logging.getLogger(__name__)
@@ -811,10 +812,9 @@ class ReportGenerator:
         no_app_terms.sort(key=sort_key)
 
         if no_app_terms:
-            logger.info(
-                f"No-app filtrados ({len(no_app_terms)}): "
-                f"{', '.join(i.name for i in no_app_terms[:10])}"
-            )
+            names = (": " + ', '.join(i.name for i in no_app_terms[:10])
+                     if config.LOG_REPORT_CONTENT else "")
+            logger.info(f"No-app filtrados ({len(no_app_terms)}){names}")
 
         # Enriquecer con datos de Turso si está disponible
         # (casino incluido: novelty/velocity también son útiles ahí)
@@ -882,7 +882,8 @@ class ReportGenerator:
                 item.velocity = velocity.get('trend', '')
                 item.velocity_change = velocity.get('change_24h', 0.0)
             except Exception as e:
-                logger.warning(f"Error enriqueciendo '{item.name}': {e}")
+                name = f"'{item.name}'" if config.LOG_REPORT_CONTENT else "un item"
+                logger.warning(f"Error enriqueciendo {name}: {e}")
 
     def _generate_executive_summary(
         self,

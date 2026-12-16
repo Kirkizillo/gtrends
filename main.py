@@ -347,6 +347,9 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
     total_exported = 0
     export_counts = {}
     failed_combinations = []  # Tracking failed term/region combinations
+    unsaved = []  # Filas que no se pudieron escribir en Sheets
+    turso_failed = False  # Algún insert en Turso falló
+    report_failed = False  # El informe no se pudo escribir en Sheets
     all_data = []  # Acumular todos los datos para el informe
     rss_titles = []  # Titulares del feed RSS del grupo (para el informe)
 
@@ -459,6 +462,7 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
 
                 except Exception as e:
                     logger.error(f"  Error exportando: {e}")
+                    unsaved.extend(batch_data)
                     # Guardar backup de emergencia
                     save_backup(batch_data, f"emergency_{term}_{geo}")
 
@@ -467,6 +471,7 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
                     try:
                         db.insert_trends(batch_data, run_group=group)
                     except Exception as e:
+                        turso_failed = True
                         logger.warning(f"  Turso insert falló: {e}")
 
         # Señal complementaria: feed RSS "Trending Now" para esta región
@@ -484,6 +489,19 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
                     logger.info(f"  RSS: {len(rss_result.data)} titulares acumulados para el informe")
                 else:
                     logger.warning(f"  RSS fallido para {geo}: {rss_result.error_message}")
+
+    # Segundo intento para las filas que fallaron (suelen ser errores
+    # puntuales de la API de Sheets que ya se han resuelto a estas alturas)
+    unsaved.extend(exporter.take_failed())
+    if unsaved:
+        logger.warning(f"\nReintentando {len(unsaved)} filas no escritas en Sheets")
+        try:
+            for sheet, count in exporter.export(unsaved).items():
+                export_counts[sheet] = export_counts.get(sheet, 0) + count
+                total_exported += count
+            unsaved = exporter.take_failed()
+        except Exception as e:
+            logger.error(f"Reintento fallido: {e}")
 
     # Resumen final
     logger.info(f"\n{'='*50}")
@@ -554,14 +572,17 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
         report_generator = ReportGenerator(db=db if db_connected else None)
         report = report_generator.generate(all_data, group=group, rss_titles=rss_titles)
 
-        # Mostrar resumen ejecutivo
-        if report.executive_summary:
+        # Mostrar resumen ejecutivo (nunca en GitHub Actions: logs públicos)
+        if report.executive_summary and config.LOG_REPORT_CONTENT:
             logger.info("\n📋 RESUMEN EJECUTIVO:")
             for line in report.executive_summary:
                 logger.info(f"  • {line}")
 
         # Mostrar informe en formato plain en los logs
-        logger.info("\n" + report_generator.format_plain(report))
+        if config.LOG_REPORT_CONTENT:
+            logger.info("\n" + report_generator.format_plain(report))
+        else:
+            logger.info("Contenido omitido (logs públicos): ver la pestaña Inf_ en Google Sheets")
 
         # Guardar informe en formato Slack para uso posterior
         slack_report = report_generator.format_slack(report)
@@ -596,7 +617,10 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
                 )
                 if sheet_name:
                     logger.info(f"\n📋 Informe exportado a Google Sheets: '{sheet_name}'")
+                else:
+                    report_failed = True
             except Exception as e:
+                report_failed = True
                 logger.warning(f"No se pudo exportar informe a Sheets: {e}")
 
         # Resumen rápido
@@ -629,6 +653,7 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
         "watchlist_detected": len(report.watchlist_apps) if all_data else 0,
         "errors_by_type": error_breakdown,
         "export_by_sheet": export_counts,
+        "unsaved_rows": len(unsaved),
         "skipped_regions": sorted(skipped_regions.keys())
     }
 
@@ -657,6 +682,16 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
             logger.warning(f"No se pudieron guardar métricas en Turso: {e}")
         finally:
             db.close()
+
+    # Un fallo de escritura en Sheets debe verse: el run acaba en rojo, lo que
+    # crea el issue y el aviso de Slack. Va al final para no perder lo demás.
+    if unsaved or report_failed:
+        if unsaved:
+            logger.error(f"❌ {len(unsaved)} filas NO se escribieron en Google Sheets"
+                         f"{' (sí están en Turso)' if db_connected and not turso_failed else ''}")
+        if report_failed:
+            logger.error("❌ El informe NO se escribió en Google Sheets")
+        sys.exit(1)
 
     logger.info("\n=== Monitoreo completado ===")
 

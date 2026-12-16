@@ -125,6 +125,10 @@ Runs 11 times daily (5 groups × 2 runs + 1 digest), staggered ~2h25min apart:
 
 Actual scans per run also depend on the adaptive per-country tier (`country_tiers.json` — see `main.py::should_scan_country`): `high` tier scans every run, `medium` only the morning run, `low` only the morning run every 3rd day. "Morning" means the scheduled cron (`SCAN_SLOT=am|pm`, set by the workflow), NOT the actual start time: GitHub starts crons hours late (median ~4.5h). That is why every run has its own cron line.
 
+**Public logs:** the repo is public, so Actions logs and artifacts are too. Report content and app names are not logged when `GITHUB_ACTIONS=true` (`config.LOG_REPORT_CONTENT`), and only `trends_*.log` / `metrics_*.json` are uploaded. Never log titles.
+
+**Sheets write failures:** failed rows are retried once at the end of the run; if any row or the `Inf_` report still cannot be written, the run exits 1 (red run, issue, Slack).
+
 **Keepalive:** GitHub disables scheduled workflows after 60 days without commits (it killed the project in May and November 2026). The digest job's "Commit status (keepalive)" step commits daily even if the digest fails or nothing changed; the watchdog opens an issue if the last commit is older than 4 days. `tests/test_keepalive.py` runs that step's real script against a local repo — keep it passing. A green run is not proof of health: check that the bot's daily commit exists.
 
 Group detection uses `github.event.schedule` for deterministic cron-to-group mapping (immune to GitHub Actions scheduling delays).

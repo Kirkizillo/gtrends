@@ -40,6 +40,13 @@ class GoogleSheetsExporter:
         self.sheet_id = sheet_id or config.GOOGLE_SHEET_ID
         self.client = None
         self.spreadsheet = None
+        # Filas que no se pudieron escribir (ver take_failed)
+        self._failed_items: List[TrendData] = []
+
+    def take_failed(self) -> List[TrendData]:
+        """Devuelve las filas no escritas hasta ahora y vacía la lista."""
+        failed, self._failed_items = self._failed_items, []
+        return failed
 
     def connect(self) -> bool:
         """
@@ -174,13 +181,14 @@ class GoogleSheetsExporter:
                 # Append en batch para mejor rendimiento
                 if rows:
                     worksheet.append_rows(rows, value_input_option='RAW')
-                    export_counts[sheet_name] = len(rows)
+                    export_counts[sheet_name] = export_counts.get(sheet_name, 0) + len(rows)
                     logger.info(f"Exportadas {len(rows)} filas a '{sheet_name}'")
                     self._check_capacity(worksheet, sheet_name)
 
             except Exception as e:
                 logger.error(f"Error exportando a '{sheet_name}': {e}")
                 export_counts[sheet_name] = 0
+                self._failed_items.extend(items)
 
         return export_counts
 

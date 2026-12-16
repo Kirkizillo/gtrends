@@ -160,6 +160,11 @@ ENABLE_RSS_TRENDS = True
 # =============================================================================
 
 LOG_DIR = "logs"
+
+# El repo es PÚBLICO, y con él los logs y artifacts de GitHub Actions: allí no
+# se imprimen nombres de apps ni el informe (van a la pestaña Inf_ de Sheets).
+# En local sí se muestran.
+LOG_REPORT_CONTENT = os.getenv("GITHUB_ACTIONS") != "true"
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 LOG_LEVEL = "INFO"
 
