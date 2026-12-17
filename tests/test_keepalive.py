@@ -2,7 +2,7 @@
 Regresión de la segunda muerte del monitor (nov-2026):
 - el commit keepalive del digest debe producirse SIEMPRE
 - main.py no debe usar la réplica embebida de Turso
-- los tiers siguen el cron programado, no la hora real de arranque
+- cada cron tiene su grupo y su turno
 - el reintento tras un 429 conserva el timeframe
 
 Ejecutar: pytest tests/test_keepalive.py -v
@@ -12,7 +12,6 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,7 +23,6 @@ import config
 import database
 import digest
 from database import TrendsDatabase
-from main import should_scan_country
 
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "trends_monitor.yml")
 
@@ -74,7 +72,6 @@ class TestKeepaliveCommit:
         git("config", "user.name", "t", cwd=work)
         git("config", "user.email", "t@t", cwd=work)
         (work / "README.md").write_text("estado\n")
-        (work / "country_tiers.json").write_text("{}\n")
         (work / "otro.md").write_text("trackeado\n")
         git("add", ".", cwd=work)
         git("commit", "-qm", "init", cwd=work)
@@ -151,18 +148,6 @@ class TestSchedule:
             assert slot == ("am" if int(cron.split()[1]) < 12 else "pm"), cron
             pairs.add((group, slot))
         assert pairs == {(g, s) for g in config.COUNTRY_GROUPS for s in ("am", "pm")}
-
-    def test_delayed_morning_run_still_scans_medium_and_low(self):
-        tiers = {"tiers": {"TH": "medium", "JP": "low"}}
-        late = datetime(2026, 1, 3, 14, 4)  # cron de 07:15 arrancado a las 14:04
-        assert should_scan_country("TH", tiers, late, "am")[0] is True
-        assert should_scan_country("JP", tiers, late, "am")[0] is True
-        assert should_scan_country("TH", tiers, late)[0] is False  # sin slot: por hora
-
-    def test_afternoon_run_crossing_midnight_skips_medium(self):
-        tiers = {"tiers": {"TH": "medium"}}
-        crossed = datetime(2026, 1, 3, 0, 30)  # cron de 19:15 arrancado a las 00:30
-        assert should_scan_country("TH", tiers, crossed, "pm")[0] is False
 
 
 class TestTursoRemote:

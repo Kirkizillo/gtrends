@@ -58,10 +58,10 @@ REGIONS_FULL = {
 # Timeframe: últimas 4 horas (términos base)
 TIMEFRAME = "now 4-H"
 
-# Timeframe para términos localizados (COUNTRY_EXTRA_TERMS)
-# Ventana más amplia porque los términos localizados tienen menor volumen
-# y en 4h no generan suficientes related queries
-TIMEFRAME_EXTRA_TERMS = "now 1-d"
+# Ventana de un día para países y términos con menos búsquedas (ver SCAN_PLAN).
+# En dic-2026 se comprobó que en 4h Google no devuelve casi nada de ellos y en
+# 24h llena las dos listas: Francia pasó de ~4 filas por consulta a 45.
+TIMEFRAME_DAY = "now 1-d"
 
 # Rate limiting: segundos entre requests
 RATE_LIMIT_SECONDS = 200
@@ -101,8 +101,7 @@ STORE_RSS_IN_TURSO = False
 # Distribución de requests
 # Divide los países en grupos para ejecutar en diferentes horarios
 # 20 regiones / 5 grupos = 4 regiones por grupo
-# Base: 3 términos × 4 regiones × 200s = 40 min (timeout 90 min)
-# Con COUNTRY_EXTRA_TERMS: 13-14 requests por grupo = 43-47 min
+# Con SCAN_PLAN: 8-13 requests por grupo × 200s = 27-43 min (timeout 90 min)
 COUNTRY_GROUPS = {
     "group_1": ["WW", "IN", "US", "BR"],  # 00:00, 12:00 UTC — Global + Americas
     "group_2": ["ID", "MX", "PH", "GB"],  # 02:25, 14:25 UTC — SE Asia + Americas + Europe
@@ -110,21 +109,6 @@ COUNTRY_GROUPS = {
     "group_4": ["TH", "FR", "IT", "CO"],  # 07:15, 19:15 UTC — Asia + Europe + LATAM
     "group_5": ["JP", "TR", "RO", "NG"]   # 09:40, 21:40 UTC — Asia + Europe + Africa
 }
-
-# =============================================================================
-# Frecuencia adaptativa de escaneo por país (tiers)
-# =============================================================================
-
-# Fichero con la asignación de tier por país (junto a main.py).
-# Se reevalúa mensualmente desde digest.py (día 1 de cada mes o --retier)
-# con el volumen real de filas de los últimos 30 días en Turso.
-TIERS_FILE = "country_tiers.json"
-
-# Umbrales de filas/día para asignar tier:
-#   high   → >= 15 filas/día  → 2 escaneos/día (sin cambios)
-#   medium → >= 4 filas/día   → 1 escaneo/día (solo el run de mañana, <12h UTC)
-#   low    → < 4 filas/día    → ~2 escaneos/semana (mañana + día del año % 3 == 0)
-TIER_THRESHOLDS = {"high_min_rows_day": 15, "medium_min_rows_day": 4}
 
 # =============================================================================
 # Configuración de Google Sheets
@@ -180,16 +164,40 @@ TERMS_REDUCED = [
     "app download"
 ]
 
-# Términos extra por país (se SUMAN a CURRENT_TERMS, no los reemplazan)
-# Países sin entrada (WW, IN, US, GB, PH, AU, VN, DE, FR, IT, JP, RO, NG) usan solo los 3 base
-COUNTRY_EXTRA_TERMS = {
-    "BR": ["baixar apk"],           # Portugués
-    "MX": ["descargar apk"],        # Español
-    "ID": ["unduh apk"],            # Bahasa Indonesia
-    "RU": ["скачать apk"],          # Ruso
-    "TH": ["ดาวน์โหลด apk"],       # Tailandés
-    "TR": ["apk indir"],            # Turco
-    "CO": ["descargar apk"],        # Español (Colombia)
+# Qué se busca en cada país y con qué ventana.
+#   TIMEFRAME (4h):      en los dos runs del día.
+#   TIMEFRAME_DAY (24h): una vez al día. Si el run de la mañana falla o no trae
+#                        nada, lo recupera el de la tarde (main.terms_due).
+# Solo términos que dan resultado en ese país: "download apk" y "app download"
+# traían menos de una fila al día en MX, CO, TR y VN (ago-nov 2026).
+_SHORT = [(term, TIMEFRAME) for term in TERMS_REDUCED]
+
+
+def _day(*terms):
+    return [(term, TIMEFRAME_DAY) for term in terms]
+
+
+SCAN_PLAN = {
+    "WW": _SHORT,
+    "IN": _SHORT,
+    "US": _SHORT,
+    "PH": _SHORT,
+    "NG": _SHORT,
+    "BR": _SHORT + _day("baixar apk"),
+    "ID": _SHORT + _day("unduh apk"),
+    "MX": [("apk", TIMEFRAME)] + _day("descargar apk"),
+    "CO": [("apk", TIMEFRAME)] + _day("descargar apk"),
+    "TR": [("apk", TIMEFRAME), ("apk indir", TIMEFRAME)],
+    "VN": [("apk", TIMEFRAME)] + _day("tải app"),
+    "RU": _day("apk", "скачать apk"),
+    "GB": _day("apk", "app download"),
+    "AU": _day("apk", "app download"),
+    "DE": _day("apk", "app download"),
+    "FR": _day("apk", "télécharger application"),
+    "IT": _day("apk", "scaricare app"),
+    "TH": _day("apk", "โหลดแอพ"),
+    "JP": _day("apk", "アプリ ダウンロード"),
+    "RO": _day("apk"),
 }
 
 CURRENT_TERMS = TERMS_REDUCED

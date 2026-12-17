@@ -9,7 +9,6 @@ Trends → entidades (todas las variantes de una app juntas) → identidad
 Las ventanas se cuentan en DÍAS CON DATOS, no en días de calendario: así un
 parón del monitor no convierte en "nuevo" o "disparado" todo lo que vuelve.
 """
-import json
 import logging
 import math
 import re
@@ -18,7 +17,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from app_identity import (AMBIGUOUS, EXTERNAL, MISSING, ON_UPTODOWN, PAID, RETIRED, LookupFailed,
+from app_identity import (AMBIGUOUS, EXTERNAL, MISSING, ON_UPTODOWN, PAID, RETIRED, SAME_NAME, LookupFailed,
                           Resolver, parse_query)
 
 logger = logging.getLogger(__name__)
@@ -31,14 +30,18 @@ MAX_MINUTES = 40     # tope de consultas a Google Play y Uptodown por ejecución
 MAX_FAILURES = 5     # fallos seguidos: nos bloquean o están caídos, no insistir
 
 # Cada cuánto se vuelve a comprobar una identidad (días)
-TTL_DAYS = {ON_UPTODOWN: 7, MISSING: 2, RETIRED: 30, PAID: 60, EXTERNAL: 7, AMBIGUOUS: 30}
+TTL_DAYS = {ON_UPTODOWN: 7, MISSING: 2, RETIRED: 30, PAID: 60, EXTERNAL: 14, AMBIGUOUS: 30}
 
-ADD, BOOST, UPDATE, REVIEW, WATCH = "AÑADIR", "POTENCIAR", "ACTUALIZAR", "RETIRADA", "VIGILAR"
+ADD, BOOST, UPDATE, REVIEW, WATCH = "AÑADIR", "POTENCIAR", "ACTUALIZAR", "DESACTIVADA", "VIGILAR"
 ACTIONS = (ADD, UPDATE, BOOST, REVIEW, WATCH)
 ACTION_TITLES = {
     ADD: "➕ Añadir a Uptodown", UPDATE: "🔄 Actualizar ficha",
-    BOOST: "🚀 Potenciar ficha", REVIEW: "🚫 Retiradas con demanda", WATCH: "👀 Vigilar (sin identificar)",
+    BOOST: "🚀 Potenciar ficha", REVIEW: "🚫 Desactivadas con demanda", WATCH: "👀 Vigilar (sin identificar)",
 }
+
+# Restos de búsquedas que no nombran una app
+GENERIC_KEYS = {"store", "pro", "lite", "android", "apps", "playstore", "google", "game", "games", "video",
+                "movie", "videos", "juegos", "maker", "installer", "mod", "premium", "editor"}
 
 # Apuestas que no delatan su nombre en la búsqueda (SportyBet, Football.com)
 _BETTING = re.compile(r"\b(betting|bets?|casino|slots?|lottery|poker|sportsbook)\b", re.I)
@@ -55,12 +58,19 @@ _RIGHTS = re.compile(r"\b(\w*tv|iptv|\w*flix|movies?|pel[ií]culas?|series|(f[u�
 
 SHEET_OPPORTUNITIES = "Oportunidades"
 SHEET_IDENTITIES = "Identidades"
+SHEET_COUNTRIES = "Países"
+SHEET_HISTORY = "Historial"
+COUNTRY_TOP = 25     # apps por país
 OPPORTUNITY_HEADERS = [
     "Acción", "App", "Prioridad", "Por qué", "Países", "Días activa (de 28)", "Crecimiento",
-    "Instalaciones GP", "Piden", "Búsqueda más frecuente", "Google Play", "Uptodown",
-    "Vista desde", "Decisión", "Clave"]
+    "Instalaciones GP", "Piden", "Versiones", "Búsqueda más frecuente", "Google Play", "Uptodown",
+    "Vista desde", "Revisión", "Decisión", "Clave"]
+COUNTRY_HEADERS = ["País", "Puesto", "App", "Evolución", "Días activa (de 7)", "Estado", "Versiones",
+                   "Búsqueda más frecuente", "Google Play", "Uptodown"]
+HISTORY_HEADERS = ["Día", "Acción", "App", "Prioridad", "Por qué", "Países", "Días activa (de 28)",
+                   "Crecimiento", "Nueva", "Clave"]
 IDENTITY_HEADERS = ["Nombre", "Estado", "App", "Package", "Google Play", "Uptodown",
-                    "Revisada", "Fijar", "Decisión", "Nota", "Clave"]
+                    "Revisada", "Fijar", "Decisión", "Nota", "Revisión", "Clave"]
 
 
 # =============================================================================
@@ -76,6 +86,7 @@ class Entity:
         self.queries: Counter = Counter()
         self.countries: Dict[int, set] = defaultdict(set)   # antigüedad del día → países
         self.hits: Counter = Counter()                       # antigüedad del día → filas
+        self.country_hits: Counter = Counter()               # (país, antigüedad del día) → filas
         self.top_days: set = set()
         self.intents: Counter = Counter()
         self.versions: Counter = Counter()
@@ -89,6 +100,7 @@ class Entity:
         self.names.update(other.names)
         self.queries.update(other.queries)
         self.hits.update(other.hits)
+        self.country_hits.update(other.country_hits)
         self.intents.update(other.intents)
         self.versions.update(other.versions)
         self.top_days |= other.top_days
@@ -98,8 +110,27 @@ class Entity:
         self.first_seen = min(dates) if dates else None
 
 
+class Volumes:
+    """
+    Filas recogidas por país esta semana y en las tres anteriores.
+
+    Todo se compara dentro de cada país: si se amplía o falla la recogida en uno,
+    las apps de los demás no suben ni bajan por ello. Un país del que antes se
+    recogía mucho menos no es comparable: allí todo parecería nuevo.
+    """
+
+    def __init__(self, rows: Counter):
+        self.recent, self.before = Counter(), Counter()
+        for (country, day), count in rows.items():
+            if day < RECENT:
+                self.recent[country] += count
+            elif day < WINDOW:
+                self.before[country] += count
+        self.comparable = {c for c, n in self.before.items() if n >= self.recent[c] and n > 0}
+
+
 def build_entities(rows: Iterable[tuple], first_seen: Dict[str, str],
-                   days: List[str]) -> Tuple[Dict[str, Entity], Counter]:
+                   days: List[str]) -> Tuple[Dict[str, Entity], Volumes]:
     """
     Agrupa las búsquedas por app.
 
@@ -109,7 +140,7 @@ def build_entities(rows: Iterable[tuple], first_seen: Dict[str, str],
         days: días con datos, del más reciente al más antiguo
 
     Returns:
-        (entidades por clave, filas totales por antigüedad del día)
+        (entidades por clave, filas recogidas por país)
     """
     age = {day: i for i, day in enumerate(days)}
     parsed, entities, totals = {}, {}, Counter()
@@ -117,7 +148,7 @@ def build_entities(rows: Iterable[tuple], first_seen: Dict[str, str],
         if day not in age:
             continue
         i = age[day]
-        totals[i] += count
+        totals[country, i] += count
         if title not in parsed:
             parsed[title] = parse_query(title)
         query = parsed[title]
@@ -128,6 +159,7 @@ def build_entities(rows: Iterable[tuple], first_seen: Dict[str, str],
         e.queries[title] += count
         e.countries[i].add(country)
         e.hits[i] += count
+        e.country_hits[country, i] += count
         if is_top:
             e.top_days.add(i)
         for intent in query.intents:
@@ -139,16 +171,19 @@ def build_entities(rows: Iterable[tuple], first_seen: Dict[str, str],
         e = entities.get(query.key)
         if e and (e.first_seen is None or day < e.first_seen):
             e.first_seen = day
-    return entities, totals
+    return entities, Volumes(totals)
 
 
-def metrics(e: Entity, totals: Counter, days: List[str]) -> dict:
+def metrics(e: Entity, volumes: Volumes, days: List[str]) -> dict:
     """Señales de una app. `growth` compara su cuota de esta semana con la de las 3 anteriores."""
-    def total(counter, start, end):
-        return sum(v for d, v in counter.items() if start <= d < end)
-    recent, before = total(e.hits, 0, RECENT), total(e.hits, RECENT, WINDOW)
-    rows_recent, rows_before = total(totals, 0, RECENT), total(totals, RECENT, WINDOW)
-    expected = before * rows_recent / rows_before if rows_before else 0
+    recent, expected = 0, 0.0
+    for (country, day), hits in e.country_hits.items():
+        if country not in volumes.comparable or day >= WINDOW:
+            continue
+        if day < RECENT:
+            recent += hits
+        else:
+            expected += hits * volumes.recent[country] / volumes.before[country]
     active = [d for d in e.hits if d < WINDOW]
     new_since = days[min(NEW_DAYS, len(days)) - 1] if days else ""
     return {
@@ -158,7 +193,8 @@ def metrics(e: Entity, totals: Counter, days: List[str]) -> dict:
         "countries": sorted(set().union(*(e.countries[d] for d in active)) if active else ()),
         # +3 en ambos lados: de 0 a 2 apariciones no es "crecer x3", es ruido
         "growth": round((recent + 3) / (expected + 3), 1),
-        "new": bool(e.first_seen and e.first_seen >= new_since and len(days) > NEW_DAYS),
+        "new": bool(e.first_seen and e.first_seen >= new_since and len(days) > NEW_DAYS
+                    and any(c in volumes.comparable for c, _ in e.country_hits)),
     }
 
 
@@ -182,6 +218,8 @@ def trend_score(m: dict) -> float:
 
 def is_casino(entity: Entity, identity: Optional[dict] = None) -> bool:
     from report_generator import CASINO_PATTERNS
+    if identity and identity.get("review"):  # alguien lo ha mirado: manda sobre los patrones
+        return identity["review"].get("what") == "casino"
     if any(CASINO_PATTERNS.search(q.lower()) for q in entity.queries):
         return True
     if not identity:
@@ -196,9 +234,9 @@ def is_casino(entity: Entity, identity: Optional[dict] = None) -> bool:
 
 
 def _is_stale(identity: Optional[dict], today: str) -> bool:
-    if not identity or not identity.get("checked"):
+    if not identity or not identity.get("checked") or identity["status"] not in TTL_DAYS:
         return True
-    ttl = TTL_DAYS.get(identity["status"], 7)
+    ttl = TTL_DAYS[identity["status"]]
     due = (datetime.strptime(identity["checked"], "%Y-%m-%d") + timedelta(days=ttl)).strftime("%Y-%m-%d")
     return due <= today
 
@@ -227,15 +265,20 @@ def identify(entities: List[Entity], registry: Dict[str, dict], resolver: Resolv
         by_country = Counter(c for countries in e.countries.values() for c in countries if c != "WW")
         country = by_country.most_common(1)[0][0] if by_country else "US"
         try:
-            known = old.get("pinned") or (old.get("sure") and old.get("status") == ON_UPTODOWN)
-            found = resolver.refresh(old, country) if known else resolver.resolve(e.name, country)
+            reviewed = (old.get("review") or {}).get("package")
+            if old.get("pinned") or (old.get("sure") and old.get("status") == ON_UPTODOWN):
+                found = resolver.refresh(old, country)
+            elif reviewed:
+                found = resolver.resolve_package(e.name, reviewed, country)
+            else:
+                found = resolver.resolve(e.name, country)
         except LookupFailed as error:
             failures += 1
             stats["failed"] += 1
             logger.warning(f"No se pudo comprobar una identidad: {error}")
             continue
         failures = 0
-        kept = {k: old[k] for k in ("pinned", "decision") if old.get(k)}
+        kept = {k: old[k] for k in ("pinned", "decision", "review") if old.get(k)}
         registry[e.key] = batch[e.key] = {**found, **kept, "name": e.name, "checked": today}
         stats["checked"] += 1
         if len(batch) >= 40:
@@ -246,25 +289,47 @@ def identify(entities: List[Entity], registry: Dict[str, dict], resolver: Resolv
     return stats
 
 
+# Lo único que se puede añadir al nombre de una app sin que pase a ser otra cosa.
+# "free fire max" es otra app y "free fire proxy server" una herramienta de terceros.
+_SAME_APP = {"global", "app", "game", "pe", "bedrock", "pocket", "edition", "messenger", "terbaru",
+             "quoc te", "lengkap", "pocket edition", "bedrock edition", "full version"}
+
+
+def sure_names(registry: Dict[str, dict]) -> Dict[str, str]:
+    """Nombres inequívocos → clave."""
+    return {i["name"]: k for k, i in registry.items() if i.get("sure") and i.get("name") and len(k) >= 5}
+
+
+def related_app(name: str, sure: Dict[str, str]) -> Optional[str]:
+    """Nombre seguro más largo contenido en otro: "free fire proxy server pro" → "free fire"."""
+    words = name.split()
+    for size in range(len(words) - 1, 0, -1):
+        for start in range(len(words) - size + 1):
+            part = " ".join(words[start:start + size])
+            if part in sure:
+                return part
+    return None
+
+
 def merge_variants(entities: Dict[str, Entity], registry: Dict[str, dict]) -> Dict[str, Entity]:
     """
-    Junta las entidades que son la misma app: mismo package, o un nombre sin
-    identificar que empieza por uno seguro ("minecraft bedrock" → minecraft).
+    Junta las entidades que son la misma app: mismo package, la misma según la
+    revisión (`same_as`), o un nombre seguro más un añadido que no lo cambia
+    ("minecraft bedrock"). Con cualquier otro añadido es algo distinto.
     """
-    sure = {registry[k]["name"]: k for k in registry
-            if registry[k].get("sure") and registry[k].get("name") and len(k) >= 5}
+    sure = sure_names(registry)
     merged: Dict[str, Entity] = {}
     home: Dict[str, str] = {}   # package → clave principal
     for e in sorted(entities.values(), key=lambda e: -sum(e.hits.values())):
         identity = registry.get(e.key) or {}
         target = e.key
-        if identity.get("status") in (None, EXTERNAL, AMBIGUOUS) and not identity.get("pinned"):
-            words = e.name.split()
-            for n in range(len(words) - 1, 0, -1):
-                parent = sure.get(" ".join(words[:n]))
-                if parent:
-                    target = parent
-                    break
+        same_as = (identity.get("review") or {}).get("same_as")
+        if same_as in registry:
+            target = same_as
+        elif identity.get("status") in (None, EXTERNAL, AMBIGUOUS) and not identity.get("pinned"):
+            parent = related_app(e.name, sure)
+            if parent and e.name.startswith(parent + " ") and e.name[len(parent) + 1:] in _SAME_APP:
+                target = sure[parent]
         package = (registry.get(target) or {}).get("package")
         if package:
             target = home.setdefault(package, target)
@@ -308,6 +373,9 @@ def classify(e: Entity, identity: Optional[dict], m: dict) -> Optional[dict]:
     status = identity.get("status")
     if "descart" in (identity.get("decision") or "").lower() or is_casino(e, identity):
         return None
+    review = identity.get("review") or {}
+    if review.get("what") == "generico":
+        return None
     score, reasons = trend_score(m), []
     if m["new"]:
         reasons.append("nueva en las búsquedas")
@@ -317,18 +385,25 @@ def classify(e: Entity, identity: Optional[dict], m: dict) -> Optional[dict]:
     if asks_us:
         reasons.append("la buscan con «uptodown»")
 
-    if status == MISSING:
+    if status == EXTERNAL and review.get("official_url") and not review.get("risk"):
+        action = ADD
+        score += 10
+        reasons.insert(0, "no está en Google Play ni en Uptodown, pero tiene web oficial")
+    elif status == MISSING:
         action = ADD
         installs = identity.get("installs") or 0
         # 10K → 0 puntos, 100M → 25
         score += min(max(math.log10(max(installs, 1)) - 4, 0), 4) / 4 * 25
-        reasons.insert(0, "está en Google Play y no hay rastro de ficha en Uptodown")
+        reasons.insert(0, "está en Google Play y " + (
+            "su package no está en Uptodown" if SAME_NAME in (identity.get("note") or "")
+            else "no hay rastro de ficha en Uptodown"))
         if installs < 50_000:
             score -= 15
             reasons.append("muy pocas instalaciones")
     elif status == RETIRED and m["days"] >= 5:
         action = REVIEW
-        reasons.insert(0, "su ficha está retirada: solo si el motivo ya no aplica")
+        if not identity.get("note"):
+            reasons.insert(0, "su ficha está desactivada (DMCA u otro motivo)")
     elif status == ON_UPTODOWN:
         wanted = _requested_newer(e, identity.get("uptodown_version"))
         behind = _days_between(identity.get("uptodown_updated"), identity.get("play_updated"))
@@ -353,11 +428,17 @@ def classify(e: Entity, identity: Optional[dict], m: dict) -> Optional[dict]:
         return None
     if asks_us:
         score += 10
-    if action in (ADD, WATCH) and _RIGHTS.search(f"{e.name} {identity.get('app_name') or ''}"):
+    if review.get("risk"):
+        score -= 15
+        reasons.append(f"⚠ {review['risk']}")
+    elif action in (ADD, WATCH) and not review and _RIGHTS.search(f"{e.name} {identity.get('app_name') or ''}"):
         score -= 15
         reasons.append("⚠ revisar derechos")
     if identity.get("note"):
         reasons.append(identity["note"])
+    related = review.get("related_to") or identity.get("related")
+    if related:
+        reasons.append(f"relacionada con {related}, pero es otra cosa")
     if not identity.get("sure") and action in (ADD, UPDATE, BOOST):
         reasons.append("identidad probable: confírmala")
     return {
@@ -365,13 +446,17 @@ def classify(e: Entity, identity: Optional[dict], m: dict) -> Optional[dict]:
         "score": max(min(round(score), 100), 0), "why": "; ".join(reasons), **m,
         "installs": identity.get("installs") or "",
         "intents": [i for i, _ in e.intents.most_common(3) if i != "uptodown"],
+        "versions": [v for v, _ in e.versions.most_common(3)],
         "query": e.queries.most_common(1)[0][0],
-        "play_url": identity.get("play_url", ""), "uptodown_url": identity.get("uptodown_url", ""),
+        "play_url": identity.get("play_url") or review.get("official_url", ""),
+        "uptodown_url": identity.get("uptodown_url", ""),
+        "review": review_text(identity),
+        "related": related or "",
         "first_seen": e.first_seen or "", "decision": identity.get("decision", ""),
     }
 
 
-def candidates(entities: Dict[str, Entity], totals: Counter, days: List[str]) -> List[Entity]:
+def candidates(entities: Dict[str, Entity], totals: Volumes, days: List[str]) -> List[Entity]:
     """Entidades que merece la pena identificar, de más a menos sólidas."""
     from report_generator import ReportGenerator
     generic = ReportGenerator()
@@ -384,13 +469,17 @@ def candidates(entities: Dict[str, Entity], totals: Counter, days: List[str]) ->
     return [e for _, e in sorted(scored, key=lambda pair: -pair[0])]
 
 
-def rank(entities: Dict[str, Entity], registry: Dict[str, dict], totals: Counter,
+def rank(merged: Dict[str, Entity], registry: Dict[str, dict], totals: Volumes,
          days: List[str]) -> List[dict]:
     found = []
-    for e in merge_variants(entities, registry).values():
+    sure = sure_names(registry)
+    for e in merged.values():
         m = metrics(e, totals, days)
         if m["days"] >= 2 and e.key in registry:
-            item = classify(e, registry[e.key], m)
+            identity = registry[e.key]
+            if not identity.get("sure"):
+                identity = {**identity, "related": related_app(e.name, sure)}
+            item = classify(e, identity, m)
             if item:
                 found.append(item)
     return sorted(found, key=lambda o: (ACTIONS.index(o["action"]), -o["score"]))
@@ -448,10 +537,21 @@ def apply_edits(registry: Dict[str, dict], opportunities: List[dict], identities
     return changed
 
 
+def review_kind(identity: Optional[dict]) -> str:
+    return ((identity or {}).get("review") or {}).get("what", "")
+
+
+def review_text(identity: dict) -> str:
+    """"herramienta: promete ..." — lo que concluyó la segunda revisión."""
+    review = identity.get("review") or {}
+    return f"{review['what']}: {review.get('summary', '')}" if review else ""
+
+
 def opportunity_rows(items: List[dict]) -> List[list]:
     return [[o["action"], o["app"], o["score"], o["why"], ", ".join(o["countries"]), o["days"],
-             o["growth"], o["installs"], ", ".join(o["intents"]), o["query"], o["play_url"],
-             o["uptodown_url"], o["first_seen"], o["decision"], o["key"]] for o in items]
+             o["growth"], o["installs"], ", ".join(o["intents"]),
+             ", ".join(o["versions"]), o["query"], o["play_url"],
+             o["uptodown_url"], o["first_seen"], o["review"], o["decision"], o["key"]] for o in items]
 
 
 def identity_rows(registry: Dict[str, dict]) -> List[list]:
@@ -460,12 +560,80 @@ def identity_rows(registry: Dict[str, dict]) -> List[list]:
         not kv[1].get("pinned"), order.index(kv[1]["status"]) if kv[1]["status"] in order else 9, kv[0]))
     return [[i.get("name", ""), i["status"], i.get("app_name", ""), i.get("package", ""),
              i.get("play_url", ""), i.get("uptodown_url", ""), i.get("checked", ""),
-             "sí" if i.get("pinned") else "", i.get("decision", ""), i.get("note", ""), key]
+             "sí" if i.get("pinned") else "", i.get("decision", ""), i.get("note", ""),
+             review_text(i), key]
             for key, i in items]
 
 
 # =============================================================================
-# 5. Secciones del digest
+# 5. Lo más buscado por país
+# =============================================================================
+
+def country_ranking(merged: Dict[str, Entity], registry: Dict[str, dict]) -> List[list]:
+    """
+    Filas de la pestaña Países: las apps más buscadas en cada país en los últimos
+    7 días con datos, también las de siempre, y cómo han cambiado de puesto
+    frente a las tres semanas anteriores. Sin apuestas.
+    """
+    recent, before = defaultdict(Counter), defaultdict(Counter)
+    active = defaultdict(set)
+    for e in merged.values():
+        if is_casino(e, registry.get(e.key)) or e.key in GENERIC_KEYS \
+                or review_kind(registry.get(e.key)) == "generico":
+            continue
+        for (country, day), hits in e.country_hits.items():
+            if day < RECENT:
+                recent[country][e.key] += hits
+                active[country, e.key].add(day)
+            elif day < WINDOW:
+                before[country][e.key] += hits
+    rows = []
+    for country in sorted(recent):
+        old = {key: i for i, (key, _) in enumerate(before[country].most_common(), 1)}
+        for position, (key, _) in enumerate(recent[country].most_common(COUNTRY_TOP), 1):
+            e, identity = merged[key], registry.get(key) or {}
+            if not before[country]:
+                change = "sin datos previos"
+            elif key not in old:
+                change = "nueva"
+            else:
+                moved = old[key] - position
+                change = f"▲ {moved}" if moved > 0 else f"▼ {-moved}" if moved < 0 else "="
+            rows.append([country, position, identity.get("app_name") or e.name, change,
+                         len(active[country, key]), identity.get("status", "sin comprobar"),
+                         ", ".join(v for v, _ in e.versions.most_common(2)),
+                         e.queries.most_common(1)[0][0], identity.get("play_url", ""),
+                         identity.get("uptodown_url", "")])
+    return rows
+
+
+def history_rows(day: str, items: List[dict]) -> List[list]:
+    return [[day, o["action"], o["app"], o["score"], o["why"], ", ".join(o["countries"]), o["days"],
+             o["growth"], "sí" if o["new"] else "", o["key"]] for o in items]
+
+
+def track_record(history: List[tuple], entities: Dict[str, Entity], registry: Dict[str, dict]) -> dict:
+    """
+    Acierto de las recomendaciones pasadas, por acción.
+
+    Returns:
+        {acción: {"total", "alive" (se siguen buscando esta semana), "added" (ya en Uptodown)}}
+    """
+    first = {}
+    for day, key, action in sorted(history):
+        first.setdefault(key, action)
+    record = {}
+    for key, action in first.items():
+        r = record.setdefault(action, {"total": 0, "alive": 0, "added": 0})
+        e = entities.get(key)
+        r["total"] += 1
+        r["alive"] += bool(e and sum(d < RECENT for d in e.hits) >= 2)
+        r["added"] += (registry.get(key) or {}).get("status") == ON_UPTODOWN
+    return record
+
+
+# =============================================================================
+# 6. Secciones del digest
 # =============================================================================
 
 DIGEST_CAPS = {ADD: 10, UPDATE: 5, BOOST: 8, REVIEW: 3, WATCH: 5}
@@ -482,7 +650,7 @@ def digest_sections(items: List[dict]) -> List[Tuple[str, List[dict], int]]:
 
 
 # =============================================================================
-# 6. Orquestación
+# 7. Orquestación
 # =============================================================================
 
 def run(db, exporter=None, until: Optional[str] = None, resolver: Optional[Resolver] = None,
@@ -502,6 +670,7 @@ def run(db, exporter=None, until: Optional[str] = None, resolver: Optional[Resol
         logger.warning("Oportunidades: no hay días con datos")
         return []
     entities, totals = build_entities(db.get_daily_queries(days[-1], until), db.get_first_seen(), days)
+    db.create_opportunity_tables()
     registry = db.load_registry()
 
     def read_edits():
@@ -516,11 +685,23 @@ def run(db, exporter=None, until: Optional[str] = None, resolver: Optional[Resol
     stats = identify(todo, registry, resolver or Resolver(), now.strftime("%Y-%m-%d"),
                      max_minutes, db.save_registry)
     read_edits()  # otra vez: lo escrito durante las consultas se perdería al publicar
-    items = rank(entities, registry, totals, days)
+    merged = merge_variants(entities, registry)
+    items = rank(merged, registry, totals, days)
+    repeated = bool(db.load_history(until, until))
+    db.save_history(until, items)
+    if len(days) == WINDOW:
+        # De hace 2 a 4 semanas con datos: ya se puede saber si duraron
+        record = track_record(db.load_history(days[-1], days[WINDOW // 2]), merged, registry)
+        for action, r in record.items():
+            logger.info(f"Acierto {action}: {r['alive']}/{r['total']} se siguen buscando, "
+                        f"{r['added']} están en Uptodown")
     counts = Counter(o["action"] for o in items)
     logger.info(f"Oportunidades: {len(entities)} apps, {len(todo)} candidatas, {stats}, {dict(counts)}")
 
     if exporter:
         exporter.write_table(SHEET_OPPORTUNITIES, OPPORTUNITY_HEADERS, opportunity_rows(items))
         exporter.write_table(SHEET_IDENTITIES, IDENTITY_HEADERS, identity_rows(registry))
+        exporter.write_table(SHEET_COUNTRIES, COUNTRY_HEADERS, country_ranking(merged, registry))
+        if not repeated:
+            exporter.append_table(SHEET_HISTORY, HISTORY_HEADERS, history_rows(until, items))
     return items

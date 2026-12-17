@@ -3,7 +3,7 @@ name: Google Trends Monitor
 on:
   # 5 grupos × 2 ejecuciones/día = 10 runs diarios
   # Separación de ~2h25min entre runs para evitar solapamientos
-  # Cada grupo tarda ~40 min (3 términos × 4 regiones × 200s)
+  # Cada grupo tarda ~40 min (8-13 búsquedas × 200s, ver config.SCAN_PLAN)
   schedule:
     # Un cron por run (no '0 0,12'): así github.event.schedule dice si es el
     # run de mañana o el de tarde aunque GitHub lo arranque horas más tarde.
@@ -37,7 +37,7 @@ on:
           - 'group_5'
           - 'digest'
 
-# Permisos necesarios para crear issues y commitear README + country_tiers.json
+# Permisos necesarios para crear issues y commitear el README
 permissions:
   contents: write
   issues: write
@@ -132,8 +132,8 @@ jobs:
           fi
         timeout-minutes: 90
 
-      # Commit del estado del README (neutro, sin datos de negocio) +
-      # country_tiers.json. Este repo es PÚBLICO: reports/ (el digest
+      # Commit del estado del README (neutro, sin datos de negocio).
+      # Este repo es PÚBLICO: reports/ (el digest
       # completo con nombres de apps) NUNCA se commitea aquí — ver el
       # step "Push digest to private archive" más abajo.
       # KEEPALIVE: este commit diario evita que GitHub desactive los workflows
@@ -146,7 +146,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md country_tiers.json
+          git add README.md
           git commit --allow-empty -m "chore(digest): status update $(date -u +%F) [skip ci]"
           for attempt in 1 2 3; do
             if git pull --rebase --autostash origin main && git push origin HEAD:main; then

@@ -13,7 +13,7 @@ import logging
 import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import config
 from trends_scraper import TrendsScraper
@@ -24,35 +24,9 @@ from database import TrendsDatabase
 from html_report import save_html_report
 from rss_trends import fetch_trending_rss, is_geo_supported
 
-
-def load_country_tiers(path: str = None) -> dict:
-    """
-    Carga country_tiers.json (asignación de tier de frecuencia por país).
-
-    Args:
-        path: Ruta al fichero (default: junto a main.py, config.TIERS_FILE)
-
-    Returns:
-        Dict con el contenido del JSON, o {} si falta o está corrupto
-        (fail-safe: sin fichero, todos los países se escanean siempre).
-    """
-    logger = logging.getLogger(__name__)
-    if path is None:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), config.TIERS_FILE)
-
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            logger.warning(f"country_tiers.json con formato inesperado — se ignoran los tiers")
-            return {}
-        return data
-    except FileNotFoundError:
-        logger.warning(f"country_tiers.json no encontrado ({path}) — todos los países se escanean")
-        return {}
-    except (json.JSONDecodeError, OSError, ValueError) as e:
-        logger.warning(f"country_tiers.json corrupto/ilegible — todos los países se escanean: {e}")
-        return {}
+# Una ventana de 24h no se repite hasta pasado este tiempo: más que la distancia
+# entre los dos runs de un grupo (12h, con los retrasos de GitHub) y menos que un día
+DAY_TERM_HOURS = 17
 
 
 def is_morning_run(now_utc: datetime, slot: str = None) -> bool:
@@ -61,8 +35,7 @@ def is_morning_run(now_utc: datetime, slot: str = None) -> bool:
 
     Manda el cron programado (SCAN_SLOT=am/pm, lo fija el workflow), no la hora
     real: GitHub arranca los crons con horas de retraso (mediana ~4,5h, máximo
-    ~11h en ago-nov 2026) y los runs "de mañana" empezaban pasadas las 12:00,
-    con lo que los países medium/low no se escaneaban en ninguno de los dos.
+    ~11h en ago-nov 2026) y los runs "de mañana" empezaban pasadas las 12:00.
     Sin slot (ejecución manual o local) se usa la hora actual.
     """
     if slot in ('am', 'pm'):
@@ -70,42 +43,28 @@ def is_morning_run(now_utc: datetime, slot: str = None) -> bool:
     return now_utc.hour < 12
 
 
-def should_scan_country(geo: str, tiers: dict, now_utc: datetime, slot: str = None) -> tuple:
+def terms_due(geo: str, last_scans: dict, now_utc: datetime, slot: str = None) -> list:
     """
-    Decide si un país debe escanearse en este run según su tier.
+    Qué toca buscar en un país en este run: [(término, ventana)].
 
-    Cada grupo tiene un run de mañana y otro de tarde/noche (ver is_morning_run):
-      - high (o desconocido): siempre → 2 escaneos/día (fail-safe)
-      - medium: solo el run de mañana → 1 escaneo/día
-      - low: solo mañanas y cuando el día del año es múltiplo de 3
-        → ~2 escaneos/semana
+    Los términos de ventana corta van siempre. Los de 24h, una vez al día: cuando
+    lo último que trajeron tiene más de DAY_TERM_HOURS. Así un run perdido o vacío
+    se recupera en el siguiente, sea el de la mañana o el de la tarde.
 
     Args:
-        geo: Código de país (ej. 'IN')
-        tiers: Dict de load_country_tiers()
-        now_utc: Datetime actual en UTC
-        slot: 'am' | 'pm' según el cron programado; None → hora actual
-
-    Returns:
-        Tupla (escanear: bool, motivo: str)
+        last_scans: get_last_scans(), o None si no hay base de datos: entonces
+            los de 24h van solo en el run de la mañana
     """
-    tier = (tiers.get('tiers') or {}).get(geo, 'high')
-    morning = is_morning_run(now_utc, slot)
+    plan = config.SCAN_PLAN.get(geo) or [(term, config.TIMEFRAME) for term in config.CURRENT_TERMS]
+    limit = (now_utc - timedelta(hours=DAY_TERM_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
 
-    if tier == 'medium':
-        if morning:
-            return (True, "medium: run de mañana")
-        return (False, "medium: solo se escanea en el run de mañana")
-
-    if tier == 'low':
-        if not morning:
-            return (False, "low: solo se escanea en el run de mañana")
-        if now_utc.timetuple().tm_yday % 3 != 0:
-            return (False, "low: solo se escanea cada 3 días (día del año % 3 == 0)")
-        return (True, "low: mañana y día apto")
-
-    # high o tier desconocido → siempre (fail-safe)
-    return (True, f"{tier}: se escanea siempre")
+    def due(term, timeframe):
+        if timeframe != config.TIMEFRAME_DAY:
+            return True
+        if last_scans is None:
+            return is_morning_run(now_utc, slot)
+        return last_scans.get((geo, term), "") < limit
+    return [(term, timeframe) for term, timeframe in plan if due(term, timeframe)]
 
 
 def setup_logging():
@@ -322,8 +281,6 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
         regions = config.CURRENT_REGIONS
         logger.info(f"=== Iniciando monitoreo de Google Trends ({mode}) ===")
 
-    terms = config.CURRENT_TERMS
-    logger.info(f"Términos: {terms}")
     logger.info(f"Regiones: {list(regions.keys())}")
 
     # Inicializar scraper, exporter y database
@@ -353,57 +310,36 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
     all_data = []  # Acumular todos los datos para el informe
     rss_titles = []  # Titulares del feed RSS del grupo (para el informe)
 
-    # Frecuencia adaptativa: decidir qué países se omiten en este run según
-    # su tier (los omitidos NO cuentan en total_combinations para que el
-    # success_rate siga siendo honesto)
-    tiers = load_country_tiers()
+    # Qué toca buscar en cada país (ver config.SCAN_PLAN)
     now_utc = datetime.utcnow()
     slot = os.getenv("SCAN_SLOT", "").strip().lower() or None
     logger.info(f"Slot programado: {slot or 'sin definir (se usa la hora actual)'}")
-    skipped_regions = {}
-    for geo in regions:
-        scan, reason = should_scan_country(geo, tiers, now_utc, slot)
-        if not scan:
-            tier = (tiers.get('tiers') or {}).get(geo, 'high')
-            skipped_regions[geo] = reason
-            logger.info(f"Tier {tier}: se omite {geo} ({reason})")
-
-    total_combinations = sum(
-        len(terms) + len(config.COUNTRY_EXTRA_TERMS.get(geo, []))
-        for geo in regions
-        if geo not in skipped_regions
-    )
+    last_scans = None
+    if db_connected:
+        try:
+            last_scans = db.get_last_scans()
+        except Exception as e:
+            logger.warning(f"No se pudo leer el último escaneo de cada país: {e}")
+    plan = {geo: terms_due(geo, last_scans, now_utc, slot) for geo in regions}
+    total_combinations = sum(len(due) for due in plan.values())
     current = 0
 
     logger.info(f"\nIniciando scraping incremental: {total_combinations} combinaciones en "
-                f"{len(regions) - len(skipped_regions)} países ({len(skipped_regions)} omitidos por tier)")
-    for geo in regions:
-        if geo in skipped_regions:
-            continue
-        country_terms = terms + config.COUNTRY_EXTRA_TERMS.get(geo, [])
-        logger.info(f"  {geo}: {len(country_terms)} términos {country_terms}")
+                f"{sum(bool(due) for due in plan.values())} países")
+    for geo, due in plan.items():
+        logger.info(f"  {geo}: {due or 'ya tiene los datos de hoy'}")
 
     # Limpiar backups antiguos al inicio
     cleanup_old_backups(keep_days=7)
 
-    # Términos localizados que ya funcionan con timeframe base (4h)
-    extra_terms_ok = {"apk indir"}
-
     for geo, country_name in regions.items():
-        # Región omitida por tier: ni términos ni RSS
-        if geo in skipped_regions:
+        if not plan[geo]:
             continue
-
-        extra_terms = config.COUNTRY_EXTRA_TERMS.get(geo, [])
-        country_terms = terms + extra_terms
-        for term in country_terms:
+        country_rows = 0
+        for term, timeframe in plan[geo]:
             current += 1
-
-            # Determinar timeframe: los extra terms (excepto los que ya funcionan) usan ventana de 1 día
-            is_extra = term in extra_terms and term not in extra_terms_ok
-            timeframe = config.TIMEFRAME_EXTRA_TERMS if is_extra else None
-            tf_label = f" [timeframe={config.TIMEFRAME_EXTRA_TERMS}]" if is_extra else ""
-            logger.info(f"\n[{current}/{total_combinations}] Procesando '{term}' en {country_name} ({geo}){tf_label}")
+            logger.info(f"\n[{current}/{total_combinations}] Procesando '{term}' en {country_name} ({geo}) "
+                        f"[{timeframe}]")
 
             batch_data = []
 
@@ -446,6 +382,7 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
                     })
 
             # Exportar inmediatamente este lote
+            country_rows += len(batch_data)
             if batch_data:
                 total_scraped += len(batch_data)
                 all_data.extend(batch_data)  # Acumular para informe
@@ -473,6 +410,10 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
                     except Exception as e:
                         turso_failed = True
                         logger.warning(f"  Turso insert falló: {e}")
+
+        if not country_rows:
+            # Códigos de país, no nombres de apps: puede ir al log público
+            print(f"::warning::{geo}: ninguna búsqueda ha traído datos en este run")
 
         # Señal complementaria: feed RSS "Trending Now" para esta región
         # (feed oficial, sin rate limiting, una consulta secuencial por país).
@@ -654,7 +595,7 @@ def run_monitor(logger, include_topics: bool = False, include_interest: bool = F
         "errors_by_type": error_breakdown,
         "export_by_sheet": export_counts,
         "unsaved_rows": len(unsaved),
-        "skipped_regions": sorted(skipped_regions.keys())
+        "skipped_regions": sorted(geo for geo, due in plan.items() if not due)
     }
 
     # Log métricas como JSON

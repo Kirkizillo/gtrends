@@ -14,7 +14,7 @@ import re
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import config
 
@@ -58,7 +58,11 @@ class TrendsDatabase:
     @staticmethod
     def _open_remote():
         """Abre una conexión remota directa (sin réplica local ni sync)."""
-        import libsql
+        try:
+            import libsql
+        except ImportError:
+            from turso_http import TursoHTTP
+            return TursoHTTP(config.TURSO_DATABASE_URL, config.TURSO_AUTH_TOKEN)
         return libsql.connect(config.TURSO_DATABASE_URL,
                               auth_token=config.TURSO_AUTH_TOKEN)
 
@@ -86,8 +90,6 @@ class TrendsDatabase:
             self._remote_only = remote_only
 
         try:
-            import libsql
-
             turso_url = config.TURSO_DATABASE_URL
             turso_token = config.TURSO_AUTH_TOKEN
 
@@ -104,6 +106,7 @@ class TrendsDatabase:
                 return True
 
             # Embedded replica: archivo local temporal + sync con Turso cloud
+            import libsql
             local_db = os.path.join(os.path.dirname(__file__), "data", "local_replica.db")
             os.makedirs(os.path.dirname(local_db), exist_ok=True)
 
@@ -182,13 +185,7 @@ class TrendsDatabase:
             )
         """)
 
-        # Identidades: nombre buscado → app concreta (ver app_identity.py)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS app_registry (
-                key TEXT PRIMARY KEY,
-                identity_json TEXT NOT NULL
-            )
-        """)
+        self.create_opportunity_tables()
 
         # Índices para consultas frecuentes
         self.conn.execute("""
@@ -815,46 +812,25 @@ class TrendsDatabase:
             'change_pct': round(change, 1)
         }
 
-    def get_country_volumes_30d(self) -> dict:
-        """
-        Filas por país en los últimos 30 días (excluye trending_rss).
-
-        Una sola query agregada — se usa en la reevaluación mensual de
-        tiers de frecuencia de escaneo (digest.py::retier_countries).
-
-        Returns:
-            Dict {country_code: filas_30d}
-        """
-        if not self.is_connected:
-            return {}
-
+    def get_last_scans(self) -> Dict[tuple, str]:
+        """(país, término) → última vez que trajo datos, en los últimos dos días."""
         rows = self.conn.execute(
-            """SELECT country_code, COUNT(*)
-               FROM trends
-               WHERE timestamp >= datetime('now', '-30 days')
-               AND data_type != 'trending_rss'
-               GROUP BY country_code"""
-        ).fetchall()
+            """SELECT country_code, term, MAX(timestamp) FROM trends
+               WHERE timestamp >= datetime('now', '-2 days') AND data_type != 'trending_rss'
+               GROUP BY country_code, term""").fetchall()
+        return {(country, term): last for country, term, last in rows}
 
-        return {row[0]: row[1] for row in rows}
-
-    def get_days_with_data_30d(self) -> int:
-        """
-        Días naturales UTC con al menos una fila en los últimos 30 días.
-
-        Mide la cobertura real de la ventana: si hubo huecos (monitor parado,
-        Turso bloqueado), dividir entre 30 infravaloraría a todos los países.
-        """
-        if not self.is_connected:
-            return 0
-
-        row = self.conn.execute(
-            """SELECT COUNT(DISTINCT substr(timestamp, 1, 10))
-               FROM trends
-               WHERE timestamp >= datetime('now', '-30 days')
-               AND data_type != 'trending_rss'"""
-        ).fetchone()
-        return int(row[0]) if row else 0
+    def get_country_days(self, until: str, days: int = 15) -> Dict[str, Dict[str, int]]:
+        """Filas por país y día en los `days` días que acaban en `until` (incluido)."""
+        rows = self.conn.execute(
+            """SELECT country_code, substr(timestamp, 1, 10), COUNT(*) FROM trends
+               WHERE timestamp >= date(?, ?) AND timestamp < date(?, '+1 day')
+               AND data_type != 'trending_rss' GROUP BY 1, 2""",
+            (until, f"-{int(days) - 1} days", until)).fetchall()
+        volumes: Dict[str, Dict[str, int]] = {}
+        for country, day, count in rows:
+            volumes.setdefault(country, {})[day] = count
+        return volumes
 
     def get_volume_last_n_days(self, n: int = 7) -> list:
         """
@@ -1099,6 +1075,46 @@ class TrendsDatabase:
     # Oportunidades (opportunities.py). Sin try/except a propósito: un fallo
     # debe verse en el digest, no pasar por "hoy no hay oportunidades".
     # =========================================================================
+
+    def create_opportunity_tables(self):
+        """Aparte de _create_tables porque en modo remoto esa no se ejecuta."""
+        # Identidades: nombre buscado → app concreta (ver app_identity.py)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS app_registry (
+                key TEXT PRIMARY KEY,
+                identity_json TEXT NOT NULL
+            )
+        """)
+        # Lo que se recomendó cada día y con qué señales, para juzgar si acertó.
+        # No caduca: son ~150 filas al día.
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS opportunity_history (
+                day TEXT NOT NULL,
+                key TEXT NOT NULL,
+                action TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                item_json TEXT NOT NULL,
+                PRIMARY KEY (day, key)
+            )
+        """)
+
+    def save_history(self, day: str, items: list):
+        """Guarda las recomendaciones de un día (si se repite, las sustituye)."""
+        self.conn.execute("DELETE FROM opportunity_history WHERE day = ?", (day,))
+        for start in range(0, len(items), 50):
+            chunk = items[start:start + 50]
+            values = [v for o in chunk for v in (day, o["key"], o["action"], o["score"],
+                                                 json.dumps(o, ensure_ascii=False))]
+            self.conn.execute("INSERT INTO opportunity_history (day, key, action, score, item_json) VALUES "
+                              + ", ".join(["(?, ?, ?, ?, ?)"] * len(chunk)), tuple(values))
+        self.conn.commit()
+        self._sync()
+
+    def load_history(self, since: str, until: str) -> list:
+        """[(día, clave, acción)] entre dos días, ambos incluidos."""
+        return self.conn.execute(
+            "SELECT day, key, action FROM opportunity_history WHERE day >= ? AND day <= ?",
+            (since, until)).fetchall()
 
     def get_data_days(self, until: str, limit: int, min_rows: int) -> list:
         """Últimos días con datos hasta `until` incluido, del más reciente al más antiguo."""

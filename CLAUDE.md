@@ -44,11 +44,11 @@ python main.py --setup
 
 **config.py** - Central configuration:
 - `CURRENT_TERMS` = `TERMS_REDUCED` (3 base terms: apk, download apk, app download)
-- `COUNTRY_EXTRA_TERMS` - Per-country localized terms (7 countries: BR, MX, ID, RU, TH, TR, CO)
+- `SCAN_PLAN` - What to search in each country and with which window. Only terms that yield there
 - `CURRENT_REGIONS` = `REGIONS_FULL` (20 regions across 5 groups, CO replaced CN since Mar 6)
 - `COUNTRY_GROUPS` - 5 groups of 4 regions each, staggered ~2h25min apart
-- `TIMEFRAME` = `"now 4-H"` — Base terms use 4-hour window
-- `TIMEFRAME_EXTRA_TERMS` = `"now 1-d"` — Localized terms use 24-hour window (more volume)
+- `TIMEFRAME` = `"now 4-H"` — high-volume terms, both runs
+- `TIMEFRAME_DAY` = `"now 1-d"` — once a day. A 4h window returns almost nothing for smaller countries (that, plus scanning them less because they returned little, left 9 countries blind Aug-Nov 2026)
 - `RATE_LIMIT_SECONDS` = 200s between requests
 - `MAX_RETRIES` = 2, `MAX_BACKOFF_SECONDS` = 180
 - `SHEET_NAMES` - Google Sheets tab names
@@ -93,6 +93,7 @@ python main.py --setup
 - Outputs three formats from one `fetch_digest_data()` call: HTML (`logs/digest_YYYY-MM-DD.html`, ephemeral artifact), Markdown (`reports/digest_YYYY-MM-DD.md`, private archive only), and Slack Block Kit (`build_slack_digest_blocks()`, sent via `notify_slack_success()` to a private channel — never the public repo)
 - Sections: volume comparison (vs day before), top apps (up to 25, capped per-format for display), new apps, region activity, casino/betting demoted to its own section (reuses `report_generator.CASINO_PATTERNS`)
 - `get_today_top_apps()` (database.py) deduplicates space-collapsed name variants ("789 Bingo" == "789bingo") after over-fetching from SQL, mirroring `report_generator._get_base_app_name`
+- `country_health()`: countries with no data or under a quarter of their median, in the digest and as `::warning::`
 - On Sundays (checked against the reported date, not the run date): also generates weekly report and triggers tab cleanup
 - `--weekly` flag to force weekly report; `--preview-slack` to render Slack blocks to `logs/slack_blocks_preview.json` without sending/connecting live
 - Degrades cleanly if Turso is unreachable: emits a "modo degradado" digest and still updates the README status
@@ -101,16 +102,26 @@ python main.py --setup
 **app_identity.py** - From a search to a concrete app:
 - `parse_query()` splits a search into app name + intents (old version, pc, mod, "uptodown"...) + requested versions. Handles localized filler words and Cyrillic homoglyphs
 - `Resolver.resolve()`: name → Google Play → package → Uptodown listing by package. Uptodown's search is fuzzy and always returns something, so a result only counts if the package matches (or, for apps not on Google Play, the exact name with no ambiguity)
-- Statuses: `en_uptodown`, `falta` (free on Play, never had a listing), `retirada` (listing withdrawn or without download), `de_pago` (cannot be published: Minecraft, Geometry Dash), `externa`, `ambigua`
+- Statuses: `en_uptodown`, `falta` (free on Play, never had a listing), `desactivada` (its address redirects elsewhere: DMCA or other reason; or no download), `de_pago` (cannot be published: Minecraft, Geometry Dash), `externa`, `ambigua`
 - `LookupFailed` means "could not check", never "not there"
 
 **opportunities.py** - What the content team should do (runs inside the digest job):
 - Groups all variants of an app, scores the trend and picks an action: AÑADIR, ACTUALIZAR, POTENCIAR, VIGILAR
 - Windows count days WITH data, not calendar days, so a monitor outage does not make everything look new
+- Growth and novelty are compared inside each country (`Volumes`): widening or losing a country does not move the rest
+- `merge_variants()` only joins a name to an app when the extra words do not change what it is ("minecraft bedrock"). "free fire proxy server" is something else: it stays separate, shown as related
+- Every day's recommendations are stored with their signals in `opportunity_history` (never purged) and the `Historial` tab; `track_record()` logs how many lasted
 - Identities live in Turso table `app_registry`; known names are not searched again (`TTL_DAYS`), sure ones are only refreshed
-- Sheets tabs `Oportunidades` and `Identidades` are rewritten daily, but the team's input is read first: `Decisión` ("descartar" hides the app) and `Fijar` = sí (the row overrides the monitor)
+- Sheets tabs `Oportunidades`, `Identidades` and `Países` are rewritten daily, but the team's input is read first: `Decisión` ("descartar" hides the app) and `Fijar` = sí (the row overrides the monitor)
 - Weights of `trend_score()` come from a backtest on Aug-Nov 2026: top 10 new apps still alive 2-4 weeks later 39% vs 10% for the old "new today" list. Re-run a backtest before changing them
 - Failures never break the digest; they show up as `::error::` in the run
+
+**review.py** - Second opinion on doubtful names (manual or by an agent, NEVER in GitHub Actions: it prints app names):
+- `pending` lists names the listings cannot settle; `apply` stores verdicts in the identity's `review` field
+- Precedence: team's `Fijar` > review > automatic patterns. A proposed package is verified before saving
+- `official_url` without `risk` turns an app outside Google Play into AÑADIR (open source tools, own websites)
+
+**turso_http.py** - Turso over HTTP where `libsql` cannot be installed (Windows, recent Python). Used automatically
 
 **weekly_report.py** - Weekly HTML report:
 - Top 10 apps per market (20 countries), new apps by region, cross-market trends (3+ countries)
@@ -120,9 +131,8 @@ python main.py --setup
 
 **main.py** - Orchestration:
 - Config validation with fail-fast before scraping
-- Iterates region-first, then terms (base + country extras)
-- Per-term timeframe selection: base terms use `TIMEFRAME` (4h), localized terms use `TIMEFRAME_EXTRA_TERMS` (24h)
-- `extra_terms_ok` set: localized terms that already work on 4h (e.g., `apk indir`) keep the base timeframe
+- Iterates region-first, then the terms due in that country
+- `terms_due()`: 4h terms always run; 24h terms run when their last rows are older than `DAY_TERM_HOURS`, so a lost or empty morning run is recovered in the afternoon
 - Incremental scraping and export per combination
 - Structured JSON metrics logged and saved per run
 - Error breakdown by type in final summary
@@ -137,7 +147,7 @@ Runs 11 times daily (5 groups × 2 runs + 1 digest), staggered ~2h25min apart:
 - 09:40, 21:40 UTC → group_5 (JP, TR, RO, NG)
 - 07:00 UTC → digest (consolidates the day BEFORE; weekly report if that day was a Sunday)
 
-Actual scans per run also depend on the adaptive per-country tier (`country_tiers.json` — see `main.py::should_scan_country`): `high` tier scans every run, `medium` only the morning run, `low` only the morning run every 3rd day. "Morning" means the scheduled cron (`SCAN_SLOT=am|pm`, set by the workflow), NOT the actual start time: GitHub starts crons hours late (median ~4.5h). That is why every run has its own cron line.
+What each run searches depends on `config.SCAN_PLAN` and `main.terms_due()`. `SCAN_SLOT=am|pm` (set by the workflow) is the scheduled run, NOT the actual start time: GitHub starts crons hours late (median ~4.5h). It only matters when Turso is down. Every run has its own cron line.
 
 **Public logs:** the repo is public, so Actions logs and artifacts are too. Report content and app names are not logged when `GITHUB_ACTIONS=true` (`config.LOG_REPORT_CONTENT`), and only `trends_*.log` / `metrics_*.json` are uploaded. Never log titles.
 
@@ -163,8 +173,9 @@ Stopped from Nov 14 to Dec 16, 2026 (`disabled_inactivity`) and re-enabled after
 - Mar 16: Fixed deterministic group detection (github.event.schedule), velocity query precision, normalization consistency, weekly report, tab cleanup
 - Dec 16: Keepalive always commits, main.py on remote Turso, one cron per run with am/pm slot
 - Dec 16: Opportunities (Uptodown/Google Play cross-check, identity registry, backtested score)
+- Dec 17: Per-country scan plan and health alert (replaces the frequency tiers), daily history, country ranking, second review
 
-**Active localized keywords:** `apk indir` (TR), `descargar apk` (MX, CO), `скачать apk` (RU), `baixar apk` (BR), `unduh apk` (ID), `ดาวน์โหลด apk` (TH)
+**Localized terms:** see `config.SCAN_PLAN`
 
 Topics extraction is disabled (PyTrends bug). Interest Over Time is disabled.
 Only Related Queries (Top + Rising) are active.

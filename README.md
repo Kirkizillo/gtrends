@@ -15,7 +15,7 @@ Sistema automatizado para extraer datos de Google Trends y exportarlos a Google 
 ## Características
 
 - Extrae Related Queries (Top + Rising) de Google Trends
-- 3 términos monitoreados en 20 regiones (5 grupos de países)
+- 20 regiones en 5 grupos, cada una con sus términos y su ventana
 - Ejecución automática 10 veces al día vía GitHub Actions
 - Rate limiting agresivo (200s entre requests) con backoff exponencial
 - Exportación incremental a Google Sheets (por combinación término/país)
@@ -204,9 +204,9 @@ Cuando hagas cambios al código del scraper:
 
 El sistema está en producción con la siguiente configuración:
 
-- **Términos:** 3 base (`apk`, `download apk`, `app download`) + keywords localizadas por país
-- **Keywords localizadas:** 7 países con términos extra en idioma local (ej: `baixar apk` para BR, `descargar apk` para MX y CO)
-- **Dual timeframe:** Los términos base usan ventana de 4 horas (`now 4-H`); los localizados usan 24 horas (`now 1-d`) para captar mayor volumen de datos
+- **Qué se busca:** un plan por país (`SCAN_PLAN` en `config.py`): solo los términos que allí dan resultado, en su idioma
+- **Ventanas:** 4 horas (`now 4-H`, dos veces al día) donde hay mucho volumen; 24 horas (`now 1-d`, una vez al día) en el resto. Si el run de la mañana falla o no trae nada, lo recupera el de la tarde
+- **Aviso de países sin datos:** el digest señala los que no trajeron nada o menos de la cuarta parte de lo normal
 - **Regiones:** 20 países en 5 grupos (ver abajo)
 - **Datos:** Related Queries (Top + Rising) — Topics e Interest Over Time desactivados
 - **Ejecución:** GitHub Actions, 10 veces al día (2 por grupo)
@@ -323,7 +323,7 @@ Se rehacen cada mañana con el digest. El equipo puede escribir en las columnas 
 | AÑADIR | Está gratis en Google Play y no hay rastro de ficha en Uptodown (un cambio de nombre puede ocultarla) |
 | ACTUALIZAR | Google Play va 21 días o más por delante de la ficha, o piden una versión más nueva |
 | POTENCIAR | Tiene ficha al día y la demanda crece, es nueva en las búsquedas o la buscan con «uptodown» |
-| RETIRADA | Se busca, pero su ficha se retiró o no tiene descarga. Solo si el motivo ya no aplica |
+| DESACTIVADA | Se busca, pero su ficha redirige a otro sitio (DMCA u otro motivo) o no tiene descarga |
 | VIGILAR | Tendencia sólida sin identificar |
 
 En **Decisión** se puede escribir lo que se quiera; si contiene «descartar», la app no vuelve a salir.
@@ -332,7 +332,26 @@ En **Decisión** se puede escribir lo que se quiera; si contiene «descartar», 
 cambia los enlaces y pon **Fijar** = `sí`: el monitor ya no la vuelve a identificar. También se pueden añadir filas a
 mano con Nombre, enlaces y Fijar.
 
+**`Países`**: las 25 apps más buscadas en cada país en los últimos 7 días con datos, también las de siempre, y cuántos
+puestos suben o bajan frente a las tres semanas anteriores.
+
+**`Historial`**: lo que se recomendó cada día y por qué. No se borra: sirve para comprobar si se acertó (también en la
+tabla `opportunity_history` de Turso, con todas las señales).
+
 Las apps de pago y las de apuestas no se proponen.
+
+### Segunda revisión
+
+El monitor solo compara con fichas, y hay nombres que eso no resuelve: «free fire proxy server pro» no es Free Fire sino
+una herramienta de terceros. `review.py` saca la lista de nombres dudosos y guarda lo que concluya quien los busque en la
+web (una persona o un agente). Sale en la columna **Revisión**.
+
+```bash
+python review.py pending --limit 40 --out cola.json   # nombres por revisar, los más buscados primero
+python review.py apply veredictos.json                # el formato está al principio de review.py
+```
+
+Lo que el equipo fije a mano en `Identidades` manda sobre la revisión. Un package propuesto se comprueba antes de guardarlo.
 
 ## Troubleshooting
 
@@ -388,8 +407,8 @@ RETRY_DELAY_SECONDS = 30
 MAX_BACKOFF_SECONDS = 180
 
 # Timeframe de datos
-TIMEFRAME = "now 4-H"            # Términos base (últimas 4 horas)
-TIMEFRAME_EXTRA_TERMS = "now 1-d" # Keywords localizadas (últimas 24 horas)
+TIMEFRAME = "now 4-H"      # dos veces al día
+TIMEFRAME_DAY = "now 1-d"  # una vez al día (ver SCAN_PLAN)
 ```
 
 ## Licencia

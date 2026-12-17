@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # Estados de una identidad
 ON_UPTODOWN = "en_uptodown"    # tiene ficha
 MISSING = "falta"              # gratis en Google Play y sin rastro de ficha en Uptodown
-RETIRED = "retirada"           # tuvo ficha y ya no, o la tiene sin descarga: hubo un motivo
+RETIRED = "desactivada"        # tuvo ficha y ya no (DMCA, petición del autor...) o está sin descarga
 PAID = "de_pago"               # de pago en Google Play: no se puede publicar
 EXTERNAL = "externa"           # ni en Google Play ni en Uptodown (APK de terceros o ruido)
 AMBIGUOUS = "ambigua"          # varias apps posibles: decide una persona
@@ -186,6 +186,7 @@ def parse_date(text: str) -> Optional[str]:
 # 3. Consultas a Google Play y Uptodown (páginas públicas)
 # =============================================================================
 
+SAME_NAME = "hay una ficha con ese nombre y otro package, comprueba si es la misma"
 REDIRECTED = "<redirect>"
 
 
@@ -211,7 +212,7 @@ class Resolver:
     def _get(self, url: str, params: dict = None, follow: bool = True) -> str:
         """
         GET con reintentos. '' si la página no existe. LookupFailed si no hay respuesta.
-        Con follow=False, una redirección devuelve REDIRECTED.
+        Con follow=False, una redirección devuelve REDIRECTED + la dirección de destino.
         """
         key = (url, follow, tuple(sorted((params or {}).items())))
         if key in self._cache:
@@ -228,7 +229,8 @@ class Resolver:
                 continue
             time.sleep(self.PAUSE)
             if not follow and resp.status_code in (301, 302, 308):
-                return REDIRECTED
+                self._cache[key] = REDIRECTED + resp.headers.get("location", "")
+                return self._cache[key]
             if resp.status_code == 404:
                 self._cache[key] = ""
                 return ""
@@ -299,21 +301,41 @@ class Resolver:
                 return {**result, **app}
         return None
 
-    def uptodown_by_address(self, names: List[str]) -> Optional[dict]:
+    def other_platforms(self, name: str) -> str:
+        """'Windows', 'Mac', 'Windows y Mac' o '' según dónde tenga ficha, además de Android."""
+        slug = re.sub(r"[\W_]+", "-", name).strip("-")
+        if not re.fullmatch(r"[a-z0-9-]{2,63}", slug):
+            return ""
+        found = []
+        for platform in ("windows", "mac"):
+            page = self._get(f"https://{slug}.en.uptodown.com/{platform}", follow=False)
+            if page and not page.startswith(REDIRECTED):
+                found.append(platform.capitalize())
+        return " y ".join(found)
+
+    def uptodown_by_address(self, names: List[str], package: str = "") -> Optional[dict]:
         """
         Ficha por su dirección (nombre.en.uptodown.com), que es donde se ve si la
         hubo: una que nunca existió da 404; una retirada redirige a su categoría.
 
         Returns:
-            {"url", ...datos} si existe, {"retired": True} si se retiró, None si nunca existió
+            {"url", ...datos} si existe, {"retired": True, "to": destino} si redirige o no
+            tiene descarga, None si nunca existió
         """
         slugs = [re.sub(r"[\W_]+", "-", fold(n)).strip("-") for n in names]
         retired = None
         for slug in dict.fromkeys(s for s in slugs if re.fullmatch(r"[a-z0-9-]{2,63}", s)):
             url = f"https://{slug}.en.uptodown.com/android"
             page = self._get(url, follow=False)
-            if page == REDIRECTED:
-                retired = retired or {"retired": True}
+            if page.startswith(REDIRECTED):
+                target = page[len(REDIRECTED):]
+                # A otra ficha: puede ser la misma app con otro nombre (lo dirá el package)
+                # o un desvío; a una categoría: desactivada
+                if re.match(r"https?://(?!en\.)[^/]+\.uptodown\.com/android", target):
+                    app = self.uptodown_app(target)
+                    if app["package"] and app["package"].lower() == (package or "").lower():
+                        return {"url": target, "name": slug, **app}
+                retired = retired or {"retired": True, "to": target}
             elif page:
                 self._cache[(url, True, ())] = page  # la misma página: no pedirla otra vez
                 app = self.uptodown_app(url)
@@ -360,44 +382,64 @@ class Resolver:
         country = "US" if country == "WW" else country
         play = self._find_on_play(name, country)
         if play:
-            result = {
-                "app_name": play["title"], "package": play["package"],
-                "installs": play["installs"], "play_updated": play["updated"],
-                "category": play["category"], "sure": play["match"] == "exact" and play["installs"] >= SURE_INSTALLS,
-                "play_url": f"https://play.google.com/store/apps/details?id={play['package']}",
-            }
-            # Una ficha asentada con el nombre exacto manda sobre un parecido en Google
-            # Play, y sobre los imitadores de apps que no están allí (HappyMod, APKPure)
-            named = None
-            if play["match"] != "exact":
-                named = self._find_on_uptodown(name)
-                if named["status"] == ON_UPTODOWN and named["sure"]:
-                    return named
-            listing = self.uptodown_by_package(play["package"])
-            if listing:
-                return {**result, **self._listing_fields(listing), "status": ON_UPTODOWN}
-            if play["paid"]:
-                return {**result, "status": PAID}
-            named = named or self._find_on_uptodown(name)
-            if named["status"] == ON_UPTODOWN and named["sure"]:
-                return named
-            title = play["title"]
-            address = self.uptodown_by_address([
-                name, re.split(r"\s*[:：(|–—]\s*|\s+-\s+", title)[0], title, play["package"]])
-            if address and address.get("package", "").lower() == play["package"].lower():
-                return {**result, **self._listing_fields(address), "status": ON_UPTODOWN}
-            if address and address.get("retired"):
-                return {**result, "status": RETIRED, "uptodown_url": address.get("url", "")}
-            note = named.get("note", "")
-            if named["status"] == ON_UPTODOWN:
-                note = f"Hay otra ficha con ese nombre: {named['uptodown_url']}"
-            return {**result, "status": MISSING, "note": note}
+            return self._from_play(name, play)
         found = self._find_on_uptodown(name)
         if found["status"] == EXTERNAL and name not in GENERIC_NAMES:
             address = self.uptodown_by_address([name])
             if address and address.get("retired"):
-                return {"status": RETIRED, "sure": False, "uptodown_url": address.get("url", "")}
+                return {"sure": False, **self._retired_fields(address)}
+            platforms = self.other_platforms(name)
+            if platforms:
+                found["note"] = f"Está en Uptodown para {platforms}, no para Android"
         return found
+
+    def resolve_package(self, name: str, package: str, country: str = "US") -> dict:
+        """Como resolve(), cuando ya se sabe el package (lo ha encontrado la revisión)."""
+        for where in dict.fromkeys(("US" if country == "WW" else country, "US")):
+            play = self.play_app(package, where)
+            if play:
+                return self._from_play(name, {**play, "package": package, "match": "exact"})
+        listing = self.uptodown_by_package(package)
+        if listing:
+            return {"status": ON_UPTODOWN, "app_name": listing["name"], "package": package,
+                    "sure": True, **self._listing_fields(listing)}
+        return {"status": EXTERNAL, "sure": False, "package": package}
+
+    def _from_play(self, name: str, play: dict) -> dict:
+        """Identidad de una app encontrada en Google Play."""
+        result = {
+            "app_name": play["title"], "package": play["package"],
+            "installs": play["installs"], "play_updated": play["updated"],
+            "category": play["category"], "sure": play["match"] == "exact" and play["installs"] >= SURE_INSTALLS,
+            "play_url": f"https://play.google.com/store/apps/details?id={play['package']}",
+        }
+        # Una ficha asentada con el nombre exacto manda sobre un parecido en Google
+        # Play, y sobre los imitadores de apps que no están allí (HappyMod, APKPure)
+        named = None
+        if play["match"] != "exact":
+            named = self._find_on_uptodown(name)
+            if named["status"] == ON_UPTODOWN and named["sure"]:
+                return named
+        listing = self.uptodown_by_package(play["package"])
+        if listing:
+            return {**result, **self._listing_fields(listing), "status": ON_UPTODOWN}
+        if play["paid"]:
+            return {**result, "status": PAID}
+        named = named or self._find_on_uptodown(name)
+        if named["status"] == ON_UPTODOWN and named["sure"]:
+            return named
+        title = play["title"]
+        address = self.uptodown_by_address([
+            name, re.split(r"\s*[:：(|–—]\s*|\s+-\s+", title)[0], title, play["package"]],
+            play["package"])
+        if address and address.get("package", "").lower() == play["package"].lower():
+            return {**result, **self._listing_fields(address), "status": ON_UPTODOWN}
+        if address and address.get("retired"):
+            return {**result, **self._retired_fields(address)}
+        note = named.get("note", "")
+        if named["status"] == ON_UPTODOWN:
+            note = f"{SAME_NAME}: {named['uptodown_url']}"
+        return {**result, "status": MISSING, "note": note}
 
     def _find_on_uptodown(self, name: str) -> dict:
         """Por nombre, para las apps que no están en Google Play (Snaptube, VidMate...)."""
@@ -441,6 +483,17 @@ class Resolver:
         elif identity.get("status") == ON_UPTODOWN:  # la ficha se ha retirado
             fresh.update(status=RETIRED)
         return fresh
+
+    @staticmethod
+    def _retired_fields(address: dict) -> dict:
+        target = address.get("to", "")
+        if not target:
+            note = "la ficha existe, pero sin descarga"
+        elif re.match(r"https?://(en|www)\.uptodown\.com", target):
+            note = "su dirección lleva a una categoría: desactivada (DMCA u otro motivo)"
+        else:
+            note = f"su dirección lleva a otra ficha, comprueba si es la misma app: {target}"
+        return {"status": RETIRED, "uptodown_url": address.get("url", ""), "note": note}
 
     @staticmethod
     def _listing_fields(listing: dict) -> dict:

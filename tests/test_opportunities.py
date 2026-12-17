@@ -4,6 +4,7 @@ Sin red: Google Play y Uptodown se simulan.
 
 Ejecutar: pytest tests/test_opportunities.py -v
 """
+import json
 import os
 import sqlite3
 import sys
@@ -17,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import digest
 import opportunities as opp
+import review
 from app_identity import (AMBIGUOUS, EXTERNAL, MISSING, ON_UPTODOWN, PAID, REDIRECTED, RETIRED,
                           LookupFailed, Resolver, parse_query, title_match)
 from database import TrendsDatabase
@@ -135,7 +137,23 @@ def test_retired_listing_is_not_proposed_as_new():
     """Uptodown: 404 = nunca hubo ficha; redirección a la categoría = se retiró."""
     temu = {"com.einnovation.temu": play("Temu: Shop Like a Billionaire", 10 ** 9)}
     assert FakeWeb(temu).resolve("temu")["status"] == MISSING
-    assert FakeWeb(temu, pages={"temu": REDIRECTED}).resolve("temu")["status"] == RETIRED
+    assert FakeWeb(temu, pages={"temu": REDIRECTED + "https://en.uptodown.com/android/shopping"})\
+        .resolve("temu")["status"] == RETIRED
+
+
+def test_redirect_to_the_same_package_is_a_renamed_listing():
+    web = FakeWeb({"com.new.name": play("New Name")}, {"https://old.en.uptodown.com/android":
+                  listing("Old", "com.new.name")},
+                  pages={"new-name": REDIRECTED + "https://old.en.uptodown.com/android"})
+    web.uptodown_search = lambda query: []   # el buscador no la encuentra
+    found = web.resolve("new name")
+    assert (found["status"], found["uptodown_url"]) == (ON_UPTODOWN, "https://old.en.uptodown.com/android")
+
+
+def test_listing_on_another_platform_is_noted():
+    web = FakeWeb()
+    web._get = lambda url, params=None, follow=True: "<html>" if url.endswith("/windows") else ""
+    assert "para Windows, no para Android" in web.resolve("winrar")["note"]
 
 
 def test_listing_without_download_counts_as_retired():
@@ -205,12 +223,13 @@ def entity(key="acmepay", ages=range(10), country="NG", queries=None, first_seen
         e.queries[q] += 1
     for a in ages:
         e.hits[a] += 2
+        e.country_hits[country, a] += 2
         e.countries[a].add(country)
     e.first_seen = first_seen
     return e
 
 
-TOTALS = Counter({i: 100 for i in range(28)})
+TOTALS = opp.Volumes(Counter({(c, i): 100 for c in ("NG", "GH", "IN", "BR", "MX", "US", "WW") for i in range(28)}))
 
 
 def test_variants_are_grouped():
@@ -220,16 +239,27 @@ def test_variants_are_grouped():
     assert list(entities) == ["minecraft"]
     e = entities["minecraft"]
     assert sum(e.hits.values()) == 4 and e.countries[0] == {"TR", "US"} and e.first_seen == "2026-09-01"
-    assert totals[0] == 8
+    assert totals.recent == Counter({"US": 7, "TR": 1, "VN": 1})
 
 
 def test_growth_is_relative_to_scan_volume():
     """Si el monitor escanea el doble, nadie ha crecido."""
     e = entity(ages=())
     for a in range(28):
-        e.hits[a] = 20 if a < 7 else 10
-    m = opp.metrics(e, Counter({a: 2000 if a < 7 else 1000 for a in range(28)}), DAYS)
-    assert m["growth"] == 1.0
+        e.country_hits["NG", a] = 20 if a < 7 else 10
+    volumes = opp.Volumes(Counter({("NG", a): 2000 if a < 7 else 1000 for a in range(28)}))
+    assert opp.metrics(e, volumes, DAYS)["growth"] == 1.0
+
+
+def test_widening_one_country_does_not_affect_the_signals():
+    """Alemania pasa de 2 a 40 filas al día: ni hunde a las demás ni llena de novedades."""
+    rows = Counter({("NG", a): 100 for a in range(28)})
+    before = opp.metrics(entity(), opp.Volumes(rows), DAYS)
+    rows.update({("DE", a): 400 if a < 7 else 2 for a in range(28)})
+    assert opp.metrics(entity(), opp.Volumes(rows), DAYS) == before
+    german = entity(country="DE", ages=range(5), first_seen=DAYS[4])
+    m = opp.metrics(german, opp.Volumes(rows), DAYS)
+    assert (m["new"], m["growth"]) == (False, 1.0)
 
 
 def test_monitor_gap_does_not_make_everything_new():
@@ -281,6 +311,11 @@ def test_variants_inherit_the_sure_identity():
         "minecraftbedrock": {"name": "minecraft bedrock", "status": EXTERNAL},
         "fb": {"name": "fb", "status": ON_UPTODOWN, "package": "com.facebook.katana"},
         "facebook": {"name": "facebook", "status": ON_UPTODOWN, "sure": True, "package": "com.facebook.katana"}}
+    # Lo que solo comparte el nombre es otra cosa, aunque se relacione con la app
+    proxy = entity("minecraftproxyserver")
+    proxy.names = Counter({"minecraft proxy server": 1})
+    assert len(opp.merge_variants({"minecraft": entity("minecraft"), proxy.key: proxy}, registry)) == 2
+    assert opp.related_app("old minecraft proxy", opp.sure_names(registry)) == "minecraft"
     bedrock = opp.Entity("minecraftbedrock")
     bedrock.names["minecraft bedrock"] += 1
     bedrock.hits[0] = 5
@@ -413,7 +448,7 @@ def test_run_end_to_end(db):
     assert [(o["action"], o["app"]) for o in items] == [(opp.ADD, "Acmepay")]
     assert db.load_registry()["acmepay"]["package"] == "com.acme.pay"
     tabs = {c.args[0]: c.args[1:] for c in exporter.write_table.call_args_list}
-    for name in (opp.SHEET_OPPORTUNITIES, opp.SHEET_IDENTITIES):
+    for name in (opp.SHEET_OPPORTUNITIES, opp.SHEET_IDENTITIES, opp.SHEET_COUNTRIES):
         headers, rows = tabs[name]
         assert rows and all(len(r) == len(headers) for r in rows)
 
@@ -429,6 +464,107 @@ def test_decisions_written_during_the_run_are_not_lost(db):
 # =============================================================================
 # Digest
 # =============================================================================
+
+UNTIL = DAYS[0]
+
+
+def fake_run(db, exporter=None):
+    if exporter is None:
+        exporter = MagicMock()
+    exporter.read_table.return_value = []
+    return opp.run(db, exporter, until=UNTIL, resolver=FakeWeb({"com.acme.pay": play("Acmepay", 50_000_000)}))
+
+
+def test_daily_history_keeps_what_was_recommended_and_why(db):
+    sheets = MagicMock()
+    items = fake_run(db, sheets)
+    rows = db.conn.execute("SELECT day, key, action, item_json FROM opportunity_history").fetchall()
+    assert [(r[0], r[1], r[2]) for r in rows] == [(UNTIL, o["key"], o["action"]) for o in items]
+    assert {"why", "growth", "days", "countries", "installs"} <= set(json.loads(rows[0][3]))
+    fake_run(db, sheets)   # repetir el digest no duplica el día
+    (_, headers, appended), = [c.args for c in sheets.append_table.call_args_list]
+    assert len(appended) == len(items) and len(appended[0]) == len(headers)
+    assert db.conn.execute("SELECT COUNT(*) FROM opportunity_history").fetchone()[0] == len(items)
+
+
+def test_track_record_counts_what_lasted():
+    alive, dead = entity("acmepay", range(5)), entity("flashapp", [20, 21])
+    history = [("2026-11-01", "acmepay", "AÑADIR"), ("2026-11-01", "flashapp", "AÑADIR"),
+               ("2026-11-05", "acmepay", "VIGILAR")]   # cuenta la primera recomendación
+    record = opp.track_record(history, {e.key: e for e in (alive, dead)},
+                              {"acmepay": {"status": ON_UPTODOWN}})
+    assert record == {"AÑADIR": {"total": 2, "alive": 1, "added": 1}}
+
+
+def test_country_ranking_includes_evergreen_apps_and_their_movement():
+    def searched(key, hits):
+        e = entity(key)
+        e.country_hits = Counter({("NG", day): n for day, n in hits.items()})
+        return e
+    rising, steady = searched("acmepay", {1: 9, 20: 1}), searched("whatsapp", {1: 5, 20: 5})
+    casino, new = searched("acmecasino", {1: 99}), searched("freshapp", {2: 1})
+    casino.queries = Counter({"acme casino": 1})
+    merged = {e.key: e for e in (rising, steady, casino, new)}
+    rows = opp.country_ranking(merged, {"whatsapp": {"status": ON_UPTODOWN, "app_name": "WhatsApp"}})
+    assert [(r[1], r[2], r[3]) for r in rows] == [(1, "acmepay", "▲ 1"), (2, "WhatsApp", "▼ 1"),
+                                                  (3, "freshapp", "nueva")]
+
+
+# --- Segunda revisión ---
+
+def verdict(**kw):
+    return {"key": "acmepay", "what": "app", "summary": "x", "sources": ["https://example.com"], **kw}
+
+
+def test_review_queue_has_only_doubtful_names_once(db):
+    fake_run(db)
+    registry = db.load_registry()
+    key = next(iter(registry))
+    registry[key].update(status=EXTERNAL, sure=False)
+    db.save_registry(registry)
+    assert key in [q["key"] for q in review.pending(db, "2026-12-17", until=UNTIL)]
+    review.apply(db, [verdict(key=key)], "2026-12-17")
+    assert key not in [q["key"] for q in review.pending(db, "2026-12-17", until=UNTIL)]
+
+
+@pytest.mark.parametrize("bad", [
+    {"key": "nobody"}, {"what": "virus"}, {"summary": " "}, {"sources": []}, {"same_as": "nobody"},
+    {"same_as": "acmepay"}])
+def test_invalid_verdicts_are_rejected(bad):
+    assert review.check(verdict(**bad), {"acmepay": {"status": EXTERNAL}})
+
+
+def test_review_never_overrides_the_team():
+    assert review.check(verdict(), {"acmepay": {"status": EXTERNAL, "pinned": True}})
+
+
+def test_review_package_is_checked_before_saving(db):
+    db.create_opportunity_tables()
+    db.save_registry({"acmepay": {"name": "acmepay", "status": EXTERNAL, "checked": "2026-12-01"}})
+    web = FakeWeb({"com.acme.pay": play("Acmepay")})
+    assert review.apply(db, [verdict(package="com.fake")], "2026-12-17", web)["rejected"]
+    review.apply(db, [verdict(package="com.acme.pay")], "2026-12-17", web)
+    saved = db.load_registry()["acmepay"]
+    assert (saved["status"], saved["package"], saved["review"]["day"]) == (MISSING, "com.acme.pay", "2026-12-17")
+
+
+def test_review_changes_what_is_recommended():
+    def result(**reviewed):
+        identity = {"status": EXTERNAL, "name": "acmepay", "review": {"summary": "x", **reviewed}}
+        e = entity(first_seen=DAYS[2], ages=range(4))
+        return opp.classify(e, identity, opp.metrics(e, TOTALS, DAYS))
+    assert result(what="generico") is None
+    assert result(what="casino") is None
+    official = result(what="app", official_url="https://acme.example")
+    assert (official["action"], official["play_url"]) == (opp.ADD, "https://acme.example")
+    assert result(what="app", official_url="https://acme.example", risk="malware")["action"] == opp.WATCH
+
+
+def test_reviewed_alias_is_merged():
+    registry = {"acmepay": {"name": "acmepay", "status": MISSING},
+                "akmepay": {"name": "akmepay", "status": EXTERNAL, "review": {"what": "app", "same_as": "acmepay"}}}
+    assert list(opp.merge_variants({k: entity(k) for k in registry}, registry)) == ["acmepay"]
+
 
 def test_digest_shows_opportunities(db):
     items = opp.run(db, None, until=DAYS[0], resolver=FakeWeb({"com.acme.pay": play("Acmepay")}))

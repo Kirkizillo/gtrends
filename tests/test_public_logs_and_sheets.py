@@ -72,7 +72,6 @@ def run(monkeypatch, tmp_path, caplog):
         monkeypatch.setattr(main, "TrendsDatabase", db)
         monkeypatch.setattr(main, "save_backup", lambda *a, **k: "")
         monkeypatch.setattr(main, "save_html_report", lambda r: "x.html")
-        monkeypatch.setattr(main, "load_country_tiers", lambda: {})
         monkeypatch.setattr(config, "ENABLE_RSS_TRENDS", False)
         monkeypatch.setattr(config, "LOG_DIR", str(tmp_path))
         monkeypatch.setattr(config, "CURRENT_REGIONS", {"IN": "India"})
@@ -81,7 +80,7 @@ def run(monkeypatch, tmp_path, caplog):
     return _run
 
 
-ROWS = 2 * len(config.CURRENT_TERMS)
+ROWS = 2 * len(config.SCAN_PLAN["IN"])
 
 
 class TestPublicLogs:

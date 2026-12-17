@@ -255,6 +255,16 @@ class GoogleSheetsExporter:
             return []
         return [dict(zip(values[0], row)) for row in values[1:]] if values else []
 
+    def append_table(self, sheet_name: str, headers: List[str], rows: List[list]):
+        """Añade filas al final de una pestaña, creándola con su cabecera si no existe."""
+        try:
+            worksheet = self.spreadsheet.worksheet(sheet_name)
+        except gspread.exceptions.WorksheetNotFound:
+            self.write_table(sheet_name, headers, [])
+            worksheet = self.spreadsheet.worksheet(sheet_name)
+        if rows:
+            worksheet.append_rows(rows, value_input_option="RAW")
+
     def write_table(self, sheet_name: str, headers: List[str], rows: List[list]):
         """Reescribe entera una pestaña, conservando su formato y su posición."""
         size = {"rows": len(rows) + 1, "cols": len(headers)}
@@ -307,7 +317,7 @@ class GoogleSheetsExporter:
                 worksheet = self.spreadsheet.worksheet(sheet_name)
 
                 # Separador con la hora del run para distinguir cada bloque
-                separator = timestamp.strftime("═══ Run %H:%M UTC ═══")
+                separator = f"═══ Run {timestamp:%H:%M} UTC ═══"
                 block = [[""], [separator]]
                 if headers:
                     block.append(headers)

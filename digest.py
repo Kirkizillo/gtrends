@@ -76,6 +76,7 @@ def fetch_digest_data(db: TrendsDatabase, date: str = None) -> dict:
         'comparison': _safe(lambda: db.get_daily_comparison(date=date),
                             {'today': 0, 'yesterday': 0, 'change_pct': 0.0}),
         'history_7d': _safe(lambda: db.get_volume_last_n_days(7), []),
+        'weak_countries': _safe(lambda: country_health(db, date), []),
     }
     data['degraded'] = degraded
     return data
@@ -358,6 +359,9 @@ def generate_digest_markdown(data: dict) -> str:
         "",
     ]
 
+    if data.get('weak_countries'):
+        lines += [f"> ⚠️ **Países con pocos datos:** {format_health(data['weak_countries'])}", ""]
+
     lines += _opportunities_markdown(data.get('opportunities'))
 
     if data.get('degraded'):
@@ -505,6 +509,9 @@ def build_slack_digest_blocks(data: dict, history_7d: list = None,
          "text": _slack_tldr(data, app_items, casino_items)}},
         {"type": "divider"},
     ]
+    if data.get('weak_countries'):
+        blocks.insert(2, {"type": "section", "text": {"type": "mrkdwn",
+                      "text": f"⚠️ *Países con pocos datos:* {format_health(data['weak_countries'])}"}})
 
     # Lo primero, lo accionable. Una section por acción: el límite de Slack es
     # de 3000 caracteres por section.
@@ -680,122 +687,37 @@ def prune_old_reports(reports_dir: str, days: int = 90):
 
 
 # =============================================================================
-# Reevaluación mensual de tiers de frecuencia de escaneo
+# Salud de la recogida por país
 # =============================================================================
 
-def compute_tier(rows_day: float, thresholds: dict = None) -> str:
+MIN_HEALTH_DAYS = 5   # días previos con datos para saber qué es normal en un país
+
+
+def country_health(db: TrendsDatabase, date: str) -> list:
     """
-    Asigna tier según filas/día:
-      high   → >= high_min_rows_day (default 15)
-      medium → >= medium_min_rows_day (default 4)
-      low    → resto
-    """
-    if thresholds is None:
-        thresholds = getattr(config, 'TIER_THRESHOLDS',
-                             {"high_min_rows_day": 15, "medium_min_rows_day": 4})
-    if rows_day >= thresholds.get("high_min_rows_day", 15):
-        return "high"
-    if rows_day >= thresholds.get("medium_min_rows_day", 4):
-        return "medium"
-    return "low"
+    Países que el día `date` no trajeron nada, o menos de la cuarta parte de lo suyo.
 
-
-# Cobertura mínima (días con datos en la ventana de 30) para reevaluar tiers
-MIN_RETIER_DAYS = 10
-
-
-def retier_countries(db: TrendsDatabase, tiers_path: str = None) -> list:
-    """
-    Reevalúa el tier de cada país de config.CURRENT_REGIONS con el volumen
-    real de los últimos 30 días en Turso y reescribe country_tiers.json.
-
-    La media se calcula sobre los días con datos, no sobre 30 fijos; con menos
-    de MIN_RETIER_DAYS días de cobertura no se reevalúa nada.
-
-    Una sola query agregada (get_country_volumes_30d); países sin filas
-    cuentan como 0 → low.
-
-    Args:
-        db: TrendsDatabase conectada
-        tiers_path: Ruta al JSON de tiers (default: junto a este script)
+    Es lo que no se vio entre agosto y noviembre de 2026: nueve países llevaban
+    meses casi sin datos y todos los runs salían en verde.
 
     Returns:
-        Lista de cambios [(country, old_tier, new_tier, rows_day)]
+        [(país, filas, mediana de los días anteriores)]
     """
-    if tiers_path is None:
-        tiers_path = os.path.join(os.path.dirname(__file__),
-                                  getattr(config, 'TIERS_FILE', 'country_tiers.json'))
-
-    thresholds = getattr(config, 'TIER_THRESHOLDS',
-                         {"high_min_rows_day": 15, "medium_min_rows_day": 4})
-
-    days = db.get_days_with_data_30d()
-    if days < MIN_RETIER_DAYS:
-        raise ValueError(f"solo hay {days} días con datos en los últimos 30 "
-                         f"(mínimo {MIN_RETIER_DAYS})")
-    volumes = db.get_country_volumes_30d()
-
-    # Tiers actuales (para calcular cambios); fichero ausente/corrupto →
-    # se asume 'high' (el mismo fail-safe que should_scan_country)
-    old_tiers = {}
-    try:
-        with open(tiers_path, 'r', encoding='utf-8') as f:
-            old_data = json.load(f)
-        if isinstance(old_data, dict):
-            old_tiers = old_data.get('tiers', {}) or {}
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        logger.warning(f"No se pudo leer {tiers_path} — se asume tier 'high' previo")
-
-    changes = []
-    new_tiers = {}
-    stats = {}
+    volumes = db.get_country_days(date)
+    problems = []
     for geo in config.CURRENT_REGIONS:
-        rows_30d = int(volumes.get(geo, 0))
-        rows_day_raw = rows_30d / days
-        tier = compute_tier(rows_day_raw, thresholds)
-        rows_day = round(rows_day_raw, 1)
-        new_tiers[geo] = tier
-        stats[geo] = {"rows_30d": rows_30d, "rows_day": rows_day}
-        old_tier = old_tiers.get(geo, 'high')
-        if old_tier != tier:
-            changes.append((geo, old_tier, tier, rows_day))
-
-    payload = {
-        "updated": datetime.utcnow().strftime("%Y-%m-%d"),
-        "source": "reevaluación mensual desde Turso (filas 30d, sin trending_rss)",
-        "days_with_data": days,
-        "thresholds": thresholds,
-        "tiers": new_tiers,
-        "stats": stats,
-    }
-    with open(tiers_path, 'w', encoding='utf-8') as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-
-    logger.info(f"Tiers reevaluados: {len(changes)} cambios — {tiers_path} actualizado")
-    return changes
+        days = dict(volumes.get(geo, {}))
+        rows = days.pop(date, 0)
+        usual = sorted(days.values())
+        median = usual[len(usual) // 2] if usual else 0
+        if rows == 0 or (len(usual) >= MIN_HEALTH_DAYS and rows < median / 4):
+            problems.append((geo, rows, median))
+    return problems
 
 
-def format_retier_section(changes: list) -> str:
-    """
-    Sección Markdown '## Cambios de frecuencia de escaneo' para el digest.
-
-    Args:
-        changes: Lista de retier_countries() (puede ser vacía)
-
-    Returns:
-        String Markdown (empieza y termina con salto de línea)
-    """
-    lines = ["", "## Cambios de frecuencia de escaneo", ""]
-    if changes:
-        lines.append("| Pais | Tier anterior | Tier nuevo | Filas/dia (30d) |")
-        lines.append("|------|---------------|------------|-----------------|")
-        for geo, old_tier, new_tier, rows_day in changes:
-            lines.append(f"| {geo} | {old_tier} | {new_tier} | {rows_day} |")
-    else:
-        lines.append("Sin cambios de tier este mes.")
-    lines.append("")
-    return "\n".join(lines)
+def format_health(problems: list) -> str:
+    return ", ".join(f"{geo} ({rows} filas, lo normal son {median})" if median else f"{geo} (sin datos)"
+                     for geo, rows, median in problems)
 
 
 def _mock_digest_data(date: str) -> dict:
@@ -945,7 +867,6 @@ def main():
     parser = argparse.ArgumentParser(description="Genera digest diario consolidado")
     parser.add_argument('--date', type=str, help="Fecha YYYY-MM-DD (default: hoy)")
     parser.add_argument('--weekly', action='store_true', help="Forzar generacion de informe semanal")
-    parser.add_argument('--retier', action='store_true', help="Forzar reevaluacion mensual de tiers de escaneo")
     parser.add_argument('--preview-slack', action='store_true',
                         help="Genera logs/slack_blocks_preview.json sin enviar nada ni tocar git")
     args = parser.parse_args()
@@ -987,30 +908,12 @@ def main():
     # matutino", no el día en curso (que a las 07:00 UTC apenas ha arrancado).
     date_str = args.date or (datetime.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d")
     data = fetch_digest_data(db, date=date_str)
+    if data['weak_countries']:
+        print(f"::warning::Países con pocos datos el {date_str}: {format_health(data['weak_countries'])}")
     if connected and not args.date:
         data['opportunities'] = compute_opportunities(db, date_str)
     html = generate_digest_html(data)
     markdown = generate_digest_markdown(data)
-
-    # Reevaluación mensual de tiers: día 1 de cada mes o --retier.
-    # Mismo patrón que el informe semanal: solo con Turso conectado y sin
-    # modo degradado. Cualquier fallo conserva el country_tiers.json anterior.
-    is_first_of_month = datetime.utcnow().day == 1
-    if (is_first_of_month or args.retier) and connected and not data.get('degraded'):
-        logger.info("Reevaluando tiers de frecuencia de escaneo (mensual)...")
-        try:
-            tier_changes = retier_countries(db)
-            section = format_retier_section(tier_changes)
-            # Insertar la sección antes del pie del digest (si existe)
-            footer = "\n---\nGenerado por Google Trends Monitor\n"
-            if markdown.endswith(footer):
-                markdown = markdown[:-len(footer)] + section + footer
-            else:
-                markdown += section
-        except Exception as e:
-            logger.warning(f"Reevaluación de tiers falló — se conserva el JSON anterior: {e}")
-    elif is_first_of_month or args.retier:
-        logger.warning("Reevaluación de tiers omitida: Turso no disponible o modo degradado")
 
     # Guardar HTML en logs/ (artifact efímero)
     output_dir = os.path.join(os.path.dirname(__file__), "logs")
