@@ -53,7 +53,7 @@ class TestTermsDue:
 
     def test_lost_or_empty_morning_is_recovered_in_the_afternoon(self):
         assert terms_due("FR", {}, NOW, "pm") == config.SCAN_PLAN["FR"]
-        assert terms_due("FR", {("FR", "apk"): ago(10)}, NOW, "pm") == config.SCAN_PLAN["FR"][1:]
+        assert terms_due("GB", {("GB", "apk"): ago(10)}, NOW, "pm") == config.SCAN_PLAN["GB"][1:]
 
     def test_without_database_only_the_morning(self):
         assert terms_due("FR", None, NOW, "am") == config.SCAN_PLAN["FR"]

@@ -169,7 +169,9 @@ TERMS_REDUCED = [
 #   TIMEFRAME_DAY (24h): una vez al día. Si el run de la mañana falla o no trae
 #                        nada, lo recupera el de la tarde (main.terms_due).
 # Solo términos que dan resultado en ese país: "download apk" y "app download"
-# traían menos de una fila al día en MX, CO, TR y VN (ago-nov 2026).
+# traían menos de una fila al día en MX, CO, TR y VN (ago-nov 2026). Probados y
+# descartados en dic-2026: "télécharger application", "scaricare app", "โหลดแอพ" y
+# "アプリ ダウンロード" traen dudas ("cómo descargar una app"), no nombres de apps.
 _SHORT = [(term, TIMEFRAME) for term in TERMS_REDUCED]
 
 
@@ -188,15 +190,15 @@ SCAN_PLAN = {
     "MX": [("apk", TIMEFRAME)] + _day("descargar apk"),
     "CO": [("apk", TIMEFRAME)] + _day("descargar apk"),
     "TR": [("apk", TIMEFRAME), ("apk indir", TIMEFRAME)],
-    "VN": [("apk", TIMEFRAME)] + _day("tải app"),
+    "VN": [("apk", TIMEFRAME)] + _day("tải apk"),
     "RU": _day("apk", "скачать apk"),
     "GB": _day("apk", "app download"),
     "AU": _day("apk", "app download"),
     "DE": _day("apk", "app download"),
-    "FR": _day("apk", "télécharger application"),
-    "IT": _day("apk", "scaricare app"),
-    "TH": _day("apk", "โหลดแอพ"),
-    "JP": _day("apk", "アプリ ダウンロード"),
+    "FR": _day("apk"),
+    "IT": _day("apk"),
+    "TH": _day("apk"),
+    "JP": _day("apk"),
     "RO": _day("apk"),
 }
 
