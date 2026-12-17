@@ -7,7 +7,7 @@ Sistema automatizado para extraer datos de Google Trends y exportarlos a Google 
 <!-- DASHBOARD:START -->
 ## Estado
 
-**✅ Operativo** — última ejecución: 2026-12-16 19:48 UTC
+**✅ Operativo** — última ejecución: 2026-12-17 08:56 UTC
 
 📬 Los informes detallados se envían al equipo por Slack (canal privado).
 <!-- DASHBOARD:END -->
