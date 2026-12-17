@@ -170,6 +170,9 @@ class ReportItem:
     # Trend velocity
     velocity: str = ""  # 'acelerando' | 'estable' | 'decayendo' | ''
     velocity_change: float = 0.0  # % cambio 24h
+    # Lo que ya sabemos del término (registro de identidades)
+    known: str = ""
+    known_url: str = ""
     # Cross-region
     spread_score: int = 0  # Número de países únicos
 
@@ -870,6 +873,15 @@ class ReportGenerator:
             logger.warning(f"Velocity batch falló: {e}")
             velocities = {}
 
+        try:
+            from opportunities import Known
+            registry = Known(self.db.load_registry())
+            for item in items:
+                found = registry.describe(item.name)
+                item.known, item.known_url = found["text"], found["url"]
+        except Exception as e:
+            logger.warning(f"No se pudo consultar el registro de identidades: {type(e).__name__}")
+
         for item in items:
             try:
                 # Novelty detection (lookup por clave primaria, barato)
@@ -1235,29 +1247,29 @@ class ReportGenerator:
         # Apps nuevas
         if report.new_apps:
             rows.append([f"✨ APPS NUEVAS ({len(report.new_apps)})", "", "", "", "", ""])
-            rows.append(["App", "Tipo", "Países", "Score", "Novedad", "Link"])
+            rows.append(["App", "Tipo", "Países", "Score", "Novedad", "Link", "Qué es", "Ficha"])
             for item in report.new_apps:
                 tipo = self._sheet_tipo(item)
                 countries = ', '.join(list(set(item.countries))[:5])
                 link = item.links[0] if item.links else ""
-                rows.append([item.name, tipo, countries, self._format_score(item), "🆕 Nueva", link])
+                rows.append([item.name, tipo, countries, self._format_score(item), "🆕 Nueva", link, item.known, item.known_url])
             rows.append(["", "", "", "", "", ""])
 
         # Tendencias globales
         if report.global_trends:
             rows.append([f"🌍 TENDENCIAS GLOBALES ({len(report.global_trends)})", "", "", "", "", ""])
-            rows.append(["App", "Países", "Spread", "Score", "Velocidad", "Link"])
+            rows.append(["App", "Países", "Spread", "Score", "Velocidad", "Link", "Qué es", "Ficha"])
             for item in report.global_trends:
                 countries = ', '.join(list(set(item.countries)))
                 vel = item.velocity if item.velocity else ""
                 link = item.links[0] if item.links else ""
-                rows.append([item.name, countries, str(item.spread_score), self._format_score(item), vel, link])
+                rows.append([item.name, countries, str(item.spread_score), self._format_score(item), vel, link, item.known, item.known_url])
             rows.append(["", "", "", "", "", ""])
 
         # Sección de apps detectadas
         if report.potential_apps:
             rows.append([f"🎯 APPS DETECTADAS ({len(report.potential_apps)})", "", "", "", "", ""])
-            rows.append(["App", "Tipo", "Países", "Score", "Versiones", "Link"])
+            rows.append(["App", "Tipo", "Países", "Score", "Versiones", "Link", "Qué es", "Ficha"])
 
             for item in report.potential_apps:
                 tipo = self._sheet_tipo(item)
@@ -1267,28 +1279,28 @@ class ReportGenerator:
                 versions = ', '.join(item.versions[:3]) if item.versions else ""
                 link = item.links[0] if item.links else ""
 
-                rows.append([item.name, tipo, countries, self._format_score(item), versions, link])
+                rows.append([item.name, tipo, countries, self._format_score(item), versions, link, item.known, item.known_url])
 
             rows.append(["", "", "", "", "", ""])  # Línea vacía
 
         # Sección de watchlist (apps que requieren revisión)
         if report.watchlist_apps:
             rows.append([f"⚠️ REQUIEREN REVISIÓN ({len(report.watchlist_apps)})", "", "", "", "", ""])
-            rows.append(["App", "Tipo", "Países", "Score", "Razón", "Link"])
+            rows.append(["App", "Tipo", "Países", "Score", "Razón", "Link", "Qué es", "Ficha"])
 
             for item in report.watchlist_apps:
                 tipo = self._sheet_tipo(item)
                 countries = ', '.join(list(set(item.countries))[:3])
                 link = item.links[0] if item.links else ""
 
-                rows.append([item.name, tipo, countries, self._format_score(item), item.review_reason, link])
+                rows.append([item.name, tipo, countries, self._format_score(item), item.review_reason, link, item.known, item.known_url])
 
             rows.append(["", "", "", "", "", ""])
 
         # Sección de casino / betting (al final, mismas columnas que apps)
         if report.casino_apps:
             rows.append([f"🎰 CASINO / BETTING ({len(report.casino_apps)})", "", "", "", "", ""])
-            rows.append(["App", "Tipo", "Países", "Score", "Versiones", "Link"])
+            rows.append(["App", "Tipo", "Países", "Score", "Versiones", "Link", "Qué es", "Ficha"])
 
             for item in report.casino_apps:
                 tipo = self._sheet_tipo(item)
@@ -1298,7 +1310,7 @@ class ReportGenerator:
                 versions = ', '.join(item.versions[:3]) if item.versions else ""
                 link = item.links[0] if item.links else ""
 
-                rows.append([item.name, tipo, countries, self._format_score(item), versions, link])
+                rows.append([item.name, tipo, countries, self._format_score(item), versions, link, item.known, item.known_url])
 
             rows.append(["", "", "", "", "", ""])
 
@@ -1315,7 +1327,7 @@ class ReportGenerator:
             rows.append([f"No-app filtrados ({len(report.no_app_terms)}): {', '.join(no_app_names)}", "", "", "", "", ""])
 
         # No retornamos headers separados porque están incluidos en las filas
-        return [], rows
+        return [], [row + [""] * (8 - len(row)) for row in rows]
 
     def format_sheet_rows(self, report: ContentReport) -> List[List[str]]:
         """

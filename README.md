@@ -353,6 +353,18 @@ python review.py apply veredictos.json                # el formato está al prin
 
 Lo que el equipo fije a mano en `Identidades` manda sobre la revisión. Un package propuesto se comprueba antes de guardarlo.
 
+### Memoria de términos
+
+Todo lo que se averigua de un término se queda guardado para siempre: qué es, sus fichas, la revisión con sus fuentes,
+los cambios de estado y un resumen mensual de cuándo, dónde y cómo se ha buscado. Si vuelve a aparecer se reconoce solo:
+los informes de cada escaneo (`Inf_…`) llevan las columnas «Qué es» y «Ficha», y `Oportunidades` avisa con «vuelve: no
+aparecía desde…» en lugar de darlo por nuevo. Para consultar uno:
+
+```bash
+python term_history.py show "nombre"   # todo lo que sabemos de un término
+python term_history.py rebuild         # rehacer los resúmenes mensuales desde Sheets
+```
+
 ## Troubleshooting
 
 ### Error: "credentials.json not found"

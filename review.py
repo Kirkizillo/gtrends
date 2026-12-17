@@ -61,6 +61,7 @@ def pending(db, today: str, limit: int = 40, until: Optional[str] = None) -> Lis
     if not days:
         return []
     entities, totals = opp.build_entities(db.get_daily_queries(days[-1], until), db.get_first_seen(), days)
+    opp.recall(entities, db.load_terms())
     registry = db.load_registry()
     sure = opp.sure_names(registry)
     merged = opp.merge_variants(entities, registry)
@@ -128,7 +129,7 @@ def apply(db, verdicts: List[dict], today: str, resolver: Optional[Resolver] = N
         review["day"] = today
         identity = {**old, "review": review}
         package = review.get("package")
-        kept = {k: old[k] for k in ("decision",) if old.get(k)}
+        kept = {k: old[k] for k in ("decision", "changes") if old.get(k)}
         if package and package == old.get("package"):
             identity["sure"] = True
         elif verdict.get("wrong_app") and old.get("package"):
@@ -145,6 +146,8 @@ def apply(db, verdicts: List[dict], today: str, resolver: Optional[Resolver] = N
                 rejected.append((key, f"{package} no está ni en Google Play ni en Uptodown"))
                 continue
             identity = {**found, **kept, "review": review, "name": old["name"], "checked": today}
+        if identity["status"] != old["status"]:
+            identity["changes"] = old.get("changes", []) + [[today, old["status"], identity["status"]]]
         registry[key] = saved[key] = identity
     if saved:
         db.save_registry(saved)

@@ -1097,6 +1097,49 @@ class TrendsDatabase:
                 PRIMARY KEY (day, key)
             )
         """)
+        # Resumen de cada término por mes. No caduca, a diferencia de `trends`:
+        # ~1.500 filas al mes (ver term_history.py)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS term_history (
+                key TEXT NOT NULL,
+                month TEXT NOT NULL,
+                data_json TEXT NOT NULL,
+                PRIMARY KEY (key, month)
+            )
+        """)
+
+    def load_terms(self, key: str = None) -> dict:
+        """{clave: {mes: datos}} de un término o de todos."""
+        where, params = (" WHERE key = ?", (key,)) if key else ("", ())
+        terms = {}
+        for k, month, data in self.conn.execute(
+                "SELECT key, month, data_json FROM term_history" + where, params).fetchall():
+            terms.setdefault(k, {})[month] = json.loads(data)
+        return terms
+
+    def save_terms(self, terms: dict):
+        rows = [(key, month, json.dumps(data, ensure_ascii=False))
+                for key, months in terms.items() for month, data in months.items()]
+        for start in range(0, len(rows), 200):
+            chunk = rows[start:start + 200]
+            self.conn.execute("INSERT OR REPLACE INTO term_history (key, month, data_json) VALUES "
+                              + ", ".join(["(?, ?, ?)"] * len(chunk)), tuple(v for r in chunk for v in r))
+        self.conn.commit()
+        self._sync()
+
+    def replace_terms(self, terms: dict):
+        """Sustituye la memoria entera; lo que ya no exista se borra al final."""
+        stale = [(k, m) for k, months in self.load_terms().items() for m in months
+                 if m not in terms.get(k, {})]
+        self.save_terms(terms)
+        for key, month in stale:
+            self.conn.execute("DELETE FROM term_history WHERE key = ? AND month = ?", (key, month))
+        self.conn.commit()
+
+    def load_term_advice(self, key: str) -> list:
+        """[(día, acción, prioridad)] de un término, en orden."""
+        return self.conn.execute(
+            "SELECT day, action, score FROM opportunity_history WHERE key = ? ORDER BY day", (key,)).fetchall()
 
     def save_history(self, day: str, items: list):
         """Guarda las recomendaciones de un día (si se repite, las sustituye)."""

@@ -80,7 +80,7 @@ python main.py --setup
 - Unicode-aware normalization (diacritics removal) consistent with database.py
 
 **database.py** - Turso (SQLite cloud) integration:
-- Tables: `trends` (all scraped data), `apps_seen` (novelty tracking), `run_metrics`, `app_registry` (identities)
+- Tables: `trends` (all scraped data), `apps_seen` (novelty tracking), `run_metrics`, `app_registry` (identities), `opportunity_history`, `term_history` (these last three never expire)
 - `_normalize_title()` - Unicode-aware normalization with diacritics removal, suffix stripping
 - Novelty detection: tracks first-seen apps, resurgent detection (>7 days gap)
 - Velocity tracking: prefix-match LIKE queries to avoid false positives
@@ -120,6 +120,12 @@ python main.py --setup
 - `pending` lists names the listings cannot settle; `apply` stores verdicts in the identity's `review` field
 - Precedence: team's `Fijar` > review > automatic patterns. A proposed package is verified before saving
 - `official_url` without `risk` turns an app outside Google Play into AÑADIR (open source tools, own websites)
+
+**term_history.py** - Permanent memory of every term (`trends` is purged at 180 days, this is not):
+- Table `term_history`: one row per term and month (days seen, countries, queries, versions). The digest rewrites the current and previous month from `trends`, so reruns and lost days fix themselves
+- What a term IS lives in `app_registry` under the same key (`parse_query().key`), with its review, sources and status changes. `opportunities.Known.describe()` reads it without any external lookup; every scan report has it in the columns "Qué es" and "Ficha"
+- A term that comes back is not new: `back_since` gives the last time it was seen
+- `python term_history.py show "name"` prints everything known; `rebuild` recreates it from Sheets (run it after changing `parse_query()`, keys may move). Never in GitHub Actions
 
 **turso_http.py** - Turso over HTTP where `libsql` cannot be installed (Windows, recent Python). Used automatically
 

@@ -17,6 +17,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
+import term_history
 from app_identity import (AMBIGUOUS, EXTERNAL, MISSING, ON_UPTODOWN, PAID, RETIRED, SAME_NAME, LookupFailed,
                           Resolver, parse_query)
 
@@ -70,7 +71,8 @@ COUNTRY_HEADERS = ["País", "Puesto", "App", "Evolución", "Días activa (de 7)"
 HISTORY_HEADERS = ["Día", "Acción", "App", "Prioridad", "Por qué", "Países", "Días activa (de 28)",
                    "Crecimiento", "Nueva", "Clave"]
 IDENTITY_HEADERS = ["Nombre", "Estado", "App", "Package", "Google Play", "Uptodown",
-                    "Revisada", "Fijar", "Decisión", "Nota", "Revisión", "Clave"]
+                    "Revisada", "Fijar", "Decisión", "Nota", "Revisión", "Primera vez", "Última vez",
+                    "Días vista", "Mejor mes", "Países", "Búsqueda más frecuente", "Clave"]
 
 
 # =============================================================================
@@ -91,6 +93,7 @@ class Entity:
         self.intents: Counter = Counter()
         self.versions: Counter = Counter()
         self.first_seen: Optional[str] = None
+        self.past: set = set()                               # todos los días en que se ha visto
 
     @property
     def name(self) -> str:
@@ -104,6 +107,7 @@ class Entity:
         self.intents.update(other.intents)
         self.versions.update(other.versions)
         self.top_days |= other.top_days
+        self.past |= other.past
         for day, countries in other.countries.items():
             self.countries[day] |= countries
         dates = [d for d in (self.first_seen, other.first_seen) if d]
@@ -174,6 +178,21 @@ def build_entities(rows: Iterable[tuple], first_seen: Dict[str, str],
     return entities, Volumes(totals)
 
 
+def recall(entities: Dict[str, Entity], memory: Dict[str, Dict[str, dict]]):
+    """Añade a cada app lo que se recuerda de ella de antes de la ventana."""
+    for e in entities.values():
+        e.past = set(term_history.active_days(memory.get(e.key)))
+        if e.past:
+            e.first_seen = min(e.past | ({e.first_seen} if e.first_seen else set()))
+
+
+def _back_since(e: Entity, active: List[int], days: List[str]) -> str:
+    """Última vez que se vio antes de volver estos días, o "" si no es un regreso."""
+    if len(days) < WINDOW or not active or max(active) >= NEW_DAYS:
+        return ""
+    return max((d for d in e.past if d < days[-1]), default="")
+
+
 def metrics(e: Entity, volumes: Volumes, days: List[str]) -> dict:
     """Señales de una app. `growth` compara su cuota de esta semana con la de las 3 anteriores."""
     recent, expected = 0, 0.0
@@ -195,6 +214,7 @@ def metrics(e: Entity, volumes: Volumes, days: List[str]) -> dict:
         "growth": round((recent + 3) / (expected + 3), 1),
         "new": bool(e.first_seen and e.first_seen >= new_since and len(days) > NEW_DAYS
                     and any(c in volumes.comparable for c, _ in e.country_hits)),
+        "back_since": _back_since(e, active, days),
     }
 
 
@@ -280,7 +300,9 @@ def identify(entities: List[Entity], registry: Dict[str, dict], resolver: Resolv
             logger.warning(f"No se pudo comprobar una identidad: {error}")
             continue
         failures = 0
-        kept = {k: old[k] for k in ("pinned", "decision", "review") if old.get(k)}
+        kept = {k: old[k] for k in ("pinned", "decision", "review", "changes") if old.get(k)}
+        if old.get("status") and old["status"] != found["status"]:
+            kept["changes"] = old.get("changes", []) + [[today, old["status"], found["status"]]]
         registry[e.key] = batch[e.key] = {**found, **kept, "name": e.name, "checked": today}
         stats["checked"] += 1
         if len(batch) >= 40:
@@ -381,6 +403,8 @@ def classify(e: Entity, identity: Optional[dict], m: dict) -> Optional[dict]:
     score, reasons = trend_score(m), []
     if m["new"]:
         reasons.append("nueva en las búsquedas")
+    elif m["back_since"]:
+        reasons.append(f"vuelve: no aparecía desde el {m['back_since']}")
     if m["growth"] >= 1.5:
         reasons.append(f"esta semana se busca x{m['growth']} más")
     asks_us = e.intents.get("uptodown", 0)
@@ -552,6 +576,44 @@ def review_text(identity: dict) -> str:
     return f"{review['what']}: {review.get('summary', '')}" if review else ""
 
 
+class Known:
+    """Qué es un término según lo que ya está guardado, sin consultar nada fuera."""
+
+    LABELS = {ON_UPTODOWN: "en Uptodown", MISSING: "no está en Uptodown", RETIRED: "desactivada en Uptodown",
+              PAID: "de pago", AMBIGUOUS: "varias apps posibles",
+              EXTERNAL: "no está en Google Play ni en Uptodown"}
+
+    def __init__(self, registry: Dict[str, dict]):
+        self.registry = registry
+        self.sure = sure_names(registry)
+
+    def describe(self, name: str) -> dict:
+        """{"text": qué es, "url": su ficha}; vacíos si no se sabe nada."""
+        query = parse_query(name)
+        name, identity = query.name, self.registry.get(query.key) or {}
+        same_as = self.registry.get((identity.get("review") or {}).get("same_as"))
+        parent = related_app(name, self.sure)
+        if same_as:
+            identity = same_as
+        elif not identity and parent and name.startswith(parent + " ") and name[len(parent) + 1:] in _SAME_APP:
+            identity = self.registry[self.sure[parent]]
+        review = identity.get("review") or {}
+        parts = [self.LABELS.get(identity.get("status"), "")]
+        app = identity.get("app_name", "")
+        if app and app.lower() != name.lower():
+            parts.append(app if identity.get("sure") else f"¿{app}?")
+        parts.append(review_text(identity))
+        related = review.get("related_to") or ("" if identity.get("sure") or identity.get("pinned") else parent)
+        if related:
+            parts.append(f"relacionada con {related}, pero es otra cosa")
+        if review.get("risk"):
+            parts.append(f"⚠ {review['risk']}")
+        if identity.get("decision"):
+            parts.append(f"decisión: {identity['decision']}")
+        return {"text": " · ".join(p for p in parts if p),
+                "url": identity.get("uptodown_url") or identity.get("play_url") or review.get("official_url", "")}
+
+
 def opportunity_rows(items: List[dict]) -> List[list]:
     return [[o["action"], o["app"], o["score"], o["why"], ", ".join(o["countries"]), o["days"],
              o["growth"], o["installs"], ", ".join(o["intents"]),
@@ -559,14 +621,19 @@ def opportunity_rows(items: List[dict]) -> List[list]:
              o["uptodown_url"], o["first_seen"], o["review"], o["decision"], o["key"]] for o in items]
 
 
-def identity_rows(registry: Dict[str, dict]) -> List[list]:
+def identity_rows(registry: Dict[str, dict], memory: Dict[str, Dict[str, dict]]) -> List[list]:
+    def life(key):
+        t = term_history.totals(memory.get(key))
+        return [t["first"], t["last"], t["days"], t["best_month"], ", ".join(t["countries"]),
+                t["query"]] if t else [""] * 6
+
     order = [ON_UPTODOWN, MISSING, RETIRED, PAID, AMBIGUOUS, EXTERNAL]
     items = sorted(registry.items(), key=lambda kv: (
         not kv[1].get("pinned"), order.index(kv[1]["status"]) if kv[1]["status"] in order else 9, kv[0]))
     return [[i.get("name", ""), i["status"], i.get("app_name", ""), i.get("package", ""),
              i.get("play_url", ""), i.get("uptodown_url", ""), i.get("checked", ""),
              "sí" if i.get("pinned") else "", i.get("decision", ""), i.get("note", ""),
-             review_text(i), key]
+             review_text(i), *life(key), key]
             for key, i in items]
 
 
@@ -676,6 +743,8 @@ def run(db, exporter=None, until: Optional[str] = None, resolver: Optional[Resol
         return []
     entities, totals = build_entities(db.get_daily_queries(days[-1], until), db.get_first_seen(), days)
     db.create_opportunity_tables()
+    memory = term_history.update(db, now.strftime("%Y-%m-%d"))
+    recall(entities, memory)
     registry = db.load_registry()
 
     def read_edits():
@@ -705,7 +774,7 @@ def run(db, exporter=None, until: Optional[str] = None, resolver: Optional[Resol
 
     if exporter:
         exporter.write_table(SHEET_OPPORTUNITIES, OPPORTUNITY_HEADERS, opportunity_rows(items))
-        exporter.write_table(SHEET_IDENTITIES, IDENTITY_HEADERS, identity_rows(registry))
+        exporter.write_table(SHEET_IDENTITIES, IDENTITY_HEADERS, identity_rows(registry, memory))
         exporter.write_table(SHEET_COUNTRIES, COUNTRY_HEADERS, country_ranking(merged, registry))
         if not repeated:
             exporter.append_table(SHEET_HISTORY, HISTORY_HEADERS, history_rows(until, items))
