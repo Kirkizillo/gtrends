@@ -548,6 +548,28 @@ def test_review_package_is_checked_before_saving(db):
     assert (saved["status"], saved["package"], saved["review"]["day"]) == (MISSING, "com.acme.pay", "2026-12-17")
 
 
+def test_review_discards_an_impostor_for_good(db):
+    """La app de Google Play se llama igual, pero no es la que se busca."""
+    fake = FakeWeb({"com.fake.acme": play("Acmepay")})
+    exporter = MagicMock()
+    exporter.read_table.return_value = []
+    run = lambda: opp.run(db, exporter, until=UNTIL, resolver=fake)
+    assert [o["action"] for o in run()] == [opp.ADD]
+    review.apply(db, [verdict(wrong_app=True)], "2026-12-17", fake)
+    saved = db.load_registry()["acmepay"]
+    assert (saved["status"], saved.get("package")) == (EXTERNAL, None)
+    db.save_registry({"acmepay": {**saved, "checked": "2026-01-01"}})   # caduca y se vuelve a buscar
+    assert not [o for o in run() if o["action"] == opp.ADD]
+    assert db.load_registry()["acmepay"]["status"] == EXTERNAL
+
+
+def test_review_confirms_a_probable_identity(db):
+    db.create_opportunity_tables()
+    db.save_registry({"acmepay": {"name": "acmepay", "status": MISSING, "package": "com.acme.pay", "sure": False}})
+    review.apply(db, [verdict(package="com.acme.pay")], "2026-12-17", FakeWeb())
+    assert db.load_registry()["acmepay"]["sure"] is True
+
+
 def test_review_changes_what_is_recommended():
     def result(**reviewed):
         identity = {"status": EXTERNAL, "name": "acmepay", "review": {"summary": "x", **reviewed}}

@@ -272,6 +272,8 @@ def identify(entities: List[Entity], registry: Dict[str, dict], resolver: Resolv
                 found = resolver.resolve_package(e.name, reviewed, country)
             else:
                 found = resolver.resolve(e.name, country)
+                if found.get("package") and found["package"] == (old.get("review") or {}).get("wrong_package"):
+                    found = {"status": EXTERNAL, "sure": False}
         except LookupFailed as error:
             failures += 1
             stats["failed"] += 1
@@ -389,6 +391,9 @@ def classify(e: Entity, identity: Optional[dict], m: dict) -> Optional[dict]:
         action = ADD
         score += 10
         reasons.insert(0, "no está en Google Play ni en Uptodown, pero tiene web oficial")
+    elif status == MISSING and review.get("risk"):
+        action = WATCH
+        reasons.insert(0, "está en Google Play y no en Uptodown")
     elif status == MISSING:
         action = ADD
         installs = identity.get("installs") or 0

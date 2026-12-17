@@ -16,7 +16,10 @@ Veredictos, una lista de objetos:
     summary     una frase: qué es y por qué se busca
     sources     direcciones que lo demuestran (no hacen falta con generico, desconocido,
                 same_as o package, que se comprueba solo)
-    package     si se ha encontrado la app concreta; se comprueba antes de guardarlo
+    package     la app concreta; se comprueba antes de guardarlo. Si es el que ya
+                tenía el monitor, queda confirmado
+    wrong_app   true si la app que ha encontrado el monitor no es la que se busca
+                (imitaciones en Google Play, otra app que se llama igual)
     same_as     clave de la app de la que es solo otro nombre ("ff" → freefire)
     related_to  app con la que tiene relación siendo otra cosa
     official_url  web del autor, si es una app legítima que no está en Google Play
@@ -90,6 +93,8 @@ def check(verdict: dict, registry: Dict[str, dict]) -> Optional[str]:
         return "falta summary"
     proved = verdict["what"] in ("generico", "desconocido") or any(
         verdict.get(k) for k in ("sources", "package", "same_as"))
+    if verdict.get("wrong_app") and verdict.get("package") == registry[verdict["key"]].get("package"):
+        return "wrong_app y package se contradicen"
     if not proved:
         return "faltan sources"
     same_as = verdict.get("same_as")
@@ -123,6 +128,13 @@ def apply(db, verdicts: List[dict], today: str, resolver: Optional[Resolver] = N
         review["day"] = today
         identity = {**old, "review": review}
         package = review.get("package")
+        kept = {k: old[k] for k in ("decision",) if old.get(k)}
+        if package and package == old.get("package"):
+            identity["sure"] = True
+        elif verdict.get("wrong_app") and old.get("package"):
+            review["wrong_package"] = old["package"]
+            identity = {"status": EXTERNAL, "sure": False, "name": old["name"], "checked": today,
+                        **kept, "review": review}
         if package and package != old.get("package"):
             try:
                 found = resolver.resolve_package(old["name"], package)
@@ -132,7 +144,6 @@ def apply(db, verdicts: List[dict], today: str, resolver: Optional[Resolver] = N
             if found["status"] == EXTERNAL:
                 rejected.append((key, f"{package} no está ni en Google Play ni en Uptodown"))
                 continue
-            kept = {k: old[k] for k in ("decision",) if old.get(k)}
             identity = {**found, **kept, "review": review, "name": old["name"], "checked": today}
         registry[key] = saved[key] = identity
     if saved:
